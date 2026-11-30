@@ -8,6 +8,7 @@ import { Fragment, useMemo, useState } from 'react'
 import { BackButton } from '@/components/back-button'
 import { type Almacen, almacenInfo } from '@/lib/almacenes'
 import {
+  type Aprendizaje,
   type Candidato,
   type Confianza,
   type LineaNota,
@@ -42,6 +43,10 @@ interface Props {
   disponibleDe: (p: ProductoNotaUI) => number | null
   onBack: () => void
   onConfirm: (items: { prodId: string; qty: number }[]) => void
+  /** Correcciones aprendidas de notas anteriores. */
+  aprendizaje?: Aprendizaje
+  /** El usuario eligio o confirmo a mano el producto de una linea. */
+  onAprender?: (consulta: string, prodId: string) => void
 }
 
 const fmt = (n: number) =>
@@ -87,7 +92,8 @@ export function NotaOrden(props: Props) {
   // (la UI dibuja siempre desde prodPorId, que si trae las fotos al dia).
   const catKey = `${productos.length}|${almacenDefault}`
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const cat = useMemo(() => prepararCatalogo(productos, almacenDefault), [catKey])
+  const base = useMemo(() => prepararCatalogo(productos, almacenDefault), [catKey])
+  const cat = useMemo(() => ({ ...base, aprendizaje: props.aprendizaje }), [base, props.aprendizaje])
   const prodPorId = useMemo(() => new Map(productos.map((p) => [p.id, p])), [productos])
 
   const procesar = () => {
@@ -497,6 +503,7 @@ export function NotaOrden(props: Props) {
                           onClick={() => {
                             cambiar(f.id, { elegido: c.id, confirmada: true })
                             setEditando(null)
+                            if (!f.agregada && f.consulta.trim()) props.onAprender?.(f.consulta, c.id)
                           }}
                           className={`w-full flex items-center gap-2 text-left px-2 py-1.5 rounded-xl border ${actual ? 'border-primary bg-secondary' : 'border-border bg-background'}`}
                         >
@@ -522,7 +529,13 @@ export function NotaOrden(props: Props) {
 
               <div className="pl-8 mt-2 flex justify-end gap-3">
                 {!f.quitada && porRevisar(f) && f.elegido && (
-                  <button onClick={() => cambiar(f.id, { confirmada: true })} className="text-[11px] font-semibold text-primary">
+                  <button
+                    onClick={() => {
+                      cambiar(f.id, { confirmada: true })
+                      if (!f.agregada && f.consulta.trim()) props.onAprender?.(f.consulta, f.elegido!)
+                    }}
+                    className="text-[11px] font-semibold text-primary"
+                  >
                     ✓ It's correct
                   </button>
                 )}

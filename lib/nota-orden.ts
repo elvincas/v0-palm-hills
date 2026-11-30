@@ -141,11 +141,24 @@ interface ProdIdx {
   nombreUtil: Tok[]
 }
 
+/**
+ * Lo que la app aprendio de las correcciones del usuario (tablas nota_alias y
+ * nota_memoria en Supabase).
+ */
+export interface Aprendizaje {
+  /** Abreviaturas / traducciones: "hp" -> "hair plus", "blue" -> "azul". */
+  alias: Map<string, string>
+  /** Texto de la linea (claveConsulta) -> producto elegido -> veces. */
+  memoria: Map<string, Map<string, number>>
+}
+
 export interface CatalogoNota {
   items: ProdIdx[]
+  porId: Map<string, ProdIdx>
   porCodigo: Map<string, ProdIdx[]>
   porBarcode: Map<string, ProdIdx>
   almacenDefault: string
+  aprendizaje?: Aprendizaje
 }
 
 export function prepararCatalogo(productos: ProductoNota[], almacenDefault: string): CatalogoNota {
@@ -173,7 +186,7 @@ export function prepararCatalogo(productos: ProductoNota[], almacenDefault: stri
     const bc = String(p.barcode || "").replace(/\D/g, "")
     if (bc.length >= 6) porBarcode.set(bc, it)
   }
-  return { items, porCodigo, porBarcode, almacenDefault }
+  return { items, porId: new Map(items.map((it) => [it.p.id, it])), porCodigo, porBarcode, almacenDefault }
 }
 
 // ── Puntaje texto -> producto ──────────────────────────────────────────────
@@ -252,8 +265,102 @@ function dice(a: Set<string>, b: Set<string>): number {
 const textoPlano = (s: string) =>
   String(s || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, " ").trim()
 
-/** Busca productos para un texto libre (sin cantidad). Tambien la usa el editor. */
+// ── Aprendizaje ──────────────────────────────────────────────────────────
+
+/** Clave con la que se recuerda una linea: "Gotas de Brillo HP" = "gotas de brillo hp". */
+export const claveConsulta = (s: string) => textoPlano(s)
+
+/** Reemplaza abreviaturas aprendidas palabra por palabra. null = nada que cambiar. */
+export function expandirAlias(texto: string, alias: Map<string, string>): string | null {
+  if (!alias.size) return null
+  let cambio = false
+  const out = textoPlano(texto)
+    .split(" ")
+    .map((w) => {
+      const e = alias.get(w)
+      if (e && e !== w) {
+        cambio = true
+        return e
+      }
+      return w
+    })
+  return cambio ? out.join(" ") : null
+}
+
+/**
+ * Deduce una abreviatura a partir de una correccion: la palabra de la nota que
+ * el producto elegido no explica, contra las palabras del producto que la nota
+ * no menciona. "gotas de brillo hp" + "Hair Plus Gotas de Brillo" -> hp = hair
+ * plus (iniciales). "shampoo blue" + "Shampoo Azul" -> blue = azul.
+ */
+export function inferirAlias(consulta: string, nombre: string): { alias: string; expansion: string } | null {
+  const palabrasQ = textoPlano(consulta).split(" ").filter((w) => w && !/^\d+$/.test(w) && !STOP.has(normTag(w)))
+  const palabrasN = textoPlano(nombre).split(" ").filter((w) => w && !/^\d+$/.test(w))
+  const toksN = tokens(palabrasN.join(" "))
+  const toksQ = tokens(palabrasQ.join(" "))
+  const tok = (w: string) => tokens(w)[0]
+  const sueltas = palabrasQ.filter((w) => {
+    const t = tok(w)
+    return t && matchTok(t, toksN) < 0.7
+  })
+  if (sueltas.length !== 1) return null
+  const alias = sueltas[0]
+  const libres = palabrasN.map((w) => {
+    const t = tok(w)
+    return !!t && !STOP.has(t.v) && !UNIDADES.has(t.v) && matchTok(t, toksQ) < 0.7
+  })
+  // Sigla: palabras seguidas del producto cuyas iniciales forman la abreviatura.
+  if (alias.length >= 2 && alias.length <= 4) {
+    for (let i = 0; i + alias.length <= palabrasN.length; i++) {
+      const tramo = palabrasN.slice(i, i + alias.length)
+      if (tramo.every((_, j) => libres[i + j]) && tramo.map((w) => w[0]).join("") === alias) {
+        return { alias, expansion: tramo.join(" ") }
+      }
+    }
+  }
+  // Traduccion palabra por palabra: una sola palabra suelta de cada lado.
+  const sinExplicar = palabrasN.filter((_, i) => libres[i])
+  if (alias.length >= 3 && sinExplicar.length === 1 && sinExplicar[0].length >= 3 && sinExplicar[0] !== alias) {
+    return { alias, expansion: sinExplicar[0] }
+  }
+  return null
+}
+
+// Une dos listas de candidatos: por producto gana el mejor puntaje; en empate,
+// el orden de la primera lista.
+function mezclar(a: Candidato[], b: Candidato[]): Candidato[] {
+  const mejor = new Map<string, Candidato>()
+  for (const c of [...a, ...b]) {
+    const ya = mejor.get(c.id)
+    if (!ya || c.score > ya.score) mejor.set(c.id, c)
+  }
+  return [...mejor.values()].sort((x, y) => y.score - x.score)
+}
+
+/**
+ * Busca productos para un texto libre (sin cantidad). Tambien la usa el editor.
+ * Aplica lo aprendido: busca tambien con las abreviaturas expandidas, y lo que
+ * el usuario ya eligio para este mismo texto va primero.
+ */
 export function buscarEnCatalogo(cat: CatalogoNota, texto: string, op: OpcionesBusqueda = {}): Candidato[] {
+  const limite = op.limite ?? 6
+  const ap = cat.aprendizaje
+  let res = buscarBase(cat, texto, op)
+  if (!ap) return res
+  const expandido = expandirAlias(texto, ap.alias)
+  if (expandido) res = mezclar(res, buscarBase(cat, expandido, op))
+  const recordados = ap.memoria.get(claveConsulta(texto))
+  if (recordados?.size) {
+    const aprendidos = [...recordados.entries()]
+      .filter(([id]) => cat.porId.has(id))
+      .sort((a, b) => b[1] - a[1])
+      .map(([id], i) => ({ id, score: i === 0 ? 1 : Math.max(0.5, 0.93 - i * 0.05) }))
+    res = mezclar(aprendidos, res)
+  }
+  return res.slice(0, limite)
+}
+
+function buscarBase(cat: CatalogoNota, texto: string, op: OpcionesBusqueda = {}): Candidato[] {
   const limite = op.limite ?? 6
   const crudos = texto.split(/\s+/).filter(Boolean)
 

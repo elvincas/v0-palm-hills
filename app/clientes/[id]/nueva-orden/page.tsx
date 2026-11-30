@@ -9,6 +9,7 @@ import { MoneyInput } from '@/components/ui/money-input'
 import { type Almacen, almacenInfo, almacenPrincipal } from '@/lib/almacenes'
 import { idbOpen, idbGetAll, idbPut, type FotoCache } from '@/lib/foto-cache'
 import { NotaOrden } from '@/components/nota-orden'
+import { aprender, aprendizajeVacio, cargarAprendizaje } from '@/lib/nota-aprendizaje'
 import { BackOrderPicker } from '@/components/back-order-picker'
 import { type BackOrderItem } from '@/lib/back-order'
 
@@ -238,6 +239,7 @@ export default function NuevaOrdenPage() {
   })
   const [almacen, setAlmacen] = useState<string>('all')
   const [almacenes, setAlmacenes] = useState<Almacen[]>([])
+  const [aprendizaje, setAprendizaje] = useState(aprendizajeVacio)
   const [sortMode, setSortMode] = useState<'sku' | 'nom'>('sku')
   const [readOnly, setReadOnly] = useState(false)
   const [page, setPage] = useState(1)
@@ -420,6 +422,9 @@ export default function NuevaOrdenPage() {
         setFechasEntrega(fechas)
         const { data: alm } = await supabase.from('almacenes').select('*').order('orden')
         if (alm) setAlmacenes(alm as Almacen[])
+        cargarAprendizaje()
+          .then(setAprendizaje)
+          .catch((e) => console.error('[v0] Error cargando aprendizaje de notas:', e))
         // Datos livianos primero (sin foto) para no esperar varios MB de imagenes.
         // Supabase/PostgREST limita cada respuesta (db-max-rows, normalmente 1000),
         // por lo que paginamos con .range() para traer TODOS los productos.
@@ -986,6 +991,12 @@ export default function NuevaOrdenPage() {
         // Desde el catalogo (ya habia productos) vuelve al catalogo; si no, a la pregunta.
         onBack={() => setModo(Object.keys(cantidades).length ? 'manual' : '')}
         onConfirm={agregarDesdeNota}
+        aprendizaje={aprendizaje}
+        onAprender={(consulta, prodId) => {
+          const pr = prodPorId.get(prodId)
+          if (!pr) return
+          setAprendizaje((ap) => aprender(ap, consulta, prodId, `${pr.nom} ${pr.fabricante || ''}`))
+        }}
       />
     )
   }
