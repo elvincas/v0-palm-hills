@@ -161,6 +161,8 @@ export interface CatalogoNota {
   porBarcode: Map<string, ProdIdx>
   almacenDefault: string
   aprendizaje?: Aprendizaje
+  /** En cuantos productos aparece cada palabra: las raras ("rinse") pesan mas que las comunes ("crece"). */
+  frecuencia: Map<string, number>
 }
 
 export function prepararCatalogo(productos: ProductoNota[], almacenDefault: string): CatalogoNota {
@@ -188,7 +190,13 @@ export function prepararCatalogo(productos: ProductoNota[], almacenDefault: stri
     const bc = String(p.barcode || "").replace(/\D/g, "")
     if (bc.length >= 6) porBarcode.set(bc, it)
   }
-  return { items, porId: new Map(items.map((it) => [it.p.id, it])), porCodigo, porBarcode, almacenDefault }
+  const frecuencia = new Map<string, number>()
+  for (const it of items) {
+    for (const v of new Set(it.palabras.filter((t) => !t.num).map((t) => t.v))) {
+      frecuencia.set(v, (frecuencia.get(v) || 0) + 1)
+    }
+  }
+  return { items, porId: new Map(items.map((it) => [it.p.id, it])), porCodigo, porBarcode, almacenDefault, frecuencia }
 }
 
 // ── Puntaje texto -> producto ──────────────────────────────────────────────
@@ -207,6 +215,13 @@ function matchTok(q: Tok, palabras: Tok[]): number {
           const a = Number(q.v)
           const b = Number(w.v)
           if (a >= 1 && b >= 1 && Math.abs(a - b) / Math.max(a, b) <= 0.06) s = 0.85
+        } else {
+          // Tamaño parecido pero no igual ("16 oz" vs "17 oz"): cuenta a medias,
+          // para que no pese mas que una palabra que si distingue el producto.
+          // Solo numeros grandes: tonos como "4" vs "5" siguen siendo distintos.
+          const a = Number(q.v)
+          const b = Number(w.v)
+          if (a >= 8 && b >= 8 && Math.abs(a - b) / Math.max(a, b) <= 0.07) s = 0.5
         }
       }
     } else {
@@ -223,13 +238,24 @@ function matchTok(q: Tok, palabras: Tok[]): number {
   return best
 }
 
-const pesoTok = (t: Tok) => (t.num ? 1.2 : UNIDADES.has(t.v) ? 0.3 : t.v.length < 3 ? 0.5 : 1)
+const pesoBase = (t: Tok) => (t.num ? 1.2 : UNIDADES.has(t.v) ? 0.3 : t.v.length < 3 ? 0.5 : 1)
 
-function puntaje(q: Tok[], it: ProdIdx): number {
+// Rareza de la palabra en el catalogo: en 1 producto pesa x1.4, en todos x0.6.
+// Palabras que no estan en el catalogo (errores, abreviaturas) quedan neutras.
+function pesoTok(t: Tok, cat: CatalogoNota): number {
+  const base = pesoBase(t)
+  if (t.num || UNIDADES.has(t.v)) return base
+  const df = cat.frecuencia.get(t.v)
+  const n = cat.items.length
+  if (!df || n < 2) return base
+  return base * (0.6 + 0.8 * (1 - Math.log(df) / Math.log(n)))
+}
+
+function puntaje(q: Tok[], it: ProdIdx, cat: CatalogoNota): number {
   let num = 0
   let den = 0
   for (const t of q) {
-    const w = pesoTok(t)
+    const w = pesoTok(t, cat)
     den += w
     num += w * matchTok(t, it.palabras)
   }
@@ -336,6 +362,21 @@ export function inferirAlias(consulta: string, nombre: string): { alias: string;
   return null
 }
 
+// Mismas palabras sin importar orden ni stopwords: "Crece Mas Rinse 16oz" =
+// "Rinse de Crece Mas 16 oz".
+const firmaConsulta = (s: string) =>
+  [...new Set(tokens(s).filter((t) => !STOP.has(t.v)).map((t) => t.v))].sort().join(" ")
+
+/** Lo que se eligio antes para este texto; si no hay exacto, para las mismas palabras en otro orden. */
+function recuerdoPara(memoria: Map<string, Map<string, number>>, texto: string) {
+  const exacto = memoria.get(claveConsulta(texto))
+  if (exacto?.size) return exacto
+  const firma = firmaConsulta(texto)
+  if (!firma) return undefined
+  for (const [clave, elegidos] of memoria) if (firmaConsulta(clave) === firma) return elegidos
+  return undefined
+}
+
 // Une dos listas de candidatos: por producto gana el mejor puntaje; en empate,
 // el orden de la primera lista.
 function mezclar(a: Candidato[], b: Candidato[]): Candidato[] {
@@ -359,7 +400,7 @@ export function buscarEnCatalogo(cat: CatalogoNota, texto: string, op: OpcionesB
   if (!ap) return res
   const expandido = expandirAlias(texto, ap.alias)
   if (expandido) res = mezclar(res, buscarBase(cat, expandido, op))
-  const recordados = ap.memoria.get(claveConsulta(texto))
+  const recordados = recuerdoPara(ap.memoria, texto)
   if (recordados?.size) {
     const aprendidos = [...recordados.entries()]
       .filter(([id]) => cat.porId.has(id))
@@ -428,7 +469,7 @@ function buscarBase(cat: CatalogoNota, texto: string, op: OpcionesBusqueda = {})
     const res: Candidato[] = []
     for (const it of cat.items) {
       if (soloAlmacen && it.almacen !== soloAlmacen) continue
-      let s = puntaje(q, it)
+      let s = puntaje(q, it, cat)
       if (s <= 0) continue
       const veces = op.favoritos?.get(it.p.id)
       if (veces) s += 0.03 * Math.min(veces, 5) / 5
