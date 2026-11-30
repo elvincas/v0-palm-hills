@@ -102,7 +102,9 @@ const plano = (s: string) =>
 const prep = (s: string) =>
   String(s || "")
     .toLowerCase()
-    .replace(/(\d)[.,](\d)/g, "$1$2") // 0.75 -> 075: un solo numero (igual en nota y catalogo)
+    // "16.8" queda como un solo numero decimal (marcador ·, que no se separa)
+    // para poder compararlo por valor con "16" en vez de leerlo como "168".
+    .replace(/(\d)[.,](\d)/g, "$1·$2")
     .replace(/[\/\-+(),.;:&*#'"_]/g, " ")
     .replace(/(\d)([a-z])/g, "$1 $2")
     .replace(/([a-z])(\d)/g, "$1 $2")
@@ -111,8 +113,8 @@ function tokens(s: string): Tok[] {
   const out: Tok[] = []
   for (const raw of prep(s).split(/\s+/)) {
     if (!raw) continue
-    if (/^\d+$/.test(raw)) {
-      const n = String(parseInt(raw, 10))
+    if (/^\d+(·\d+)?$/.test(raw)) {
+      const n = String(parseFloat(raw.replace("·", ".")))
       out.push({ v: n, p: n, num: true })
     } else {
       const v = normTag(raw)
@@ -198,7 +200,15 @@ function matchTok(q: Tok, palabras: Tok[]): number {
     if (q.num || w.num) {
       // Los numeros (tamaños, tonos) solo cuentan si son exactamente iguales:
       // "8" no puede matchear "800 ml".
-      if (q.num && w.num && q.v === w.v) s = 1
+      if (q.num && w.num) {
+        if (q.v === w.v) s = 1
+        else if (q.v.includes(".") || w.v.includes(".")) {
+          // Tamaños con decimal: "16 oz" en la nota = "16.8 oz" en el catalogo.
+          const a = Number(q.v)
+          const b = Number(w.v)
+          if (a >= 1 && b >= 1 && Math.abs(a - b) / Math.max(a, b) <= 0.06) s = 0.85
+        }
+      }
     } else {
       const a = tokenWordScore(q.v, w.v)
       const b = tokenWordScore(q.p, w.p)
