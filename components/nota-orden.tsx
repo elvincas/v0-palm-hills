@@ -86,6 +86,8 @@ export function NotaOrden(props: Props) {
   const [soloRevisar, setSoloRevisar] = useState(false)
   const [agregar, setAgregar] = useState('')
   const [resaltada, setResaltada] = useState<number | null>(null)
+  const [leyendoFoto, setLeyendoFoto] = useState(false)
+  const [errorFoto, setErrorFoto] = useState<string | null>(null)
 
   // Las fotos llegan en lotes y cambian `productos` cada vez: el indice solo
   // usa nombre/codigo/almacen, asi que se rearma solo si cambia el catalogo
@@ -119,6 +121,26 @@ export function NotaOrden(props: Props) {
       if (t) onTextoChange(texto.trim() ? `${texto.replace(/\s+$/, '')}\n${t}` : t)
     } catch {
       alert('Could not read the clipboard. Long-press inside the box and choose Paste.')
+    }
+  }
+
+  const leerFoto = async (archivo: File | undefined) => {
+    if (!archivo) return
+    setLeyendoFoto(true)
+    setErrorFoto(null)
+    try {
+      const body = new FormData()
+      body.append('imagen', await reducirImagen(archivo), 'nota.jpg')
+      const res = await fetch('/api/nota-imagen', { method: 'POST', body })
+      const data = (await res.json().catch(() => ({}))) as { texto?: string; error?: string }
+      if (!res.ok) throw new Error(data.error || 'Could not read the photo.')
+      const t = (data.texto ?? '').trim()
+      if (!t) throw new Error('No order list was found in the photo.')
+      onTextoChange(texto.trim() ? `${texto.replace(/\s+$/, '')}\n${t}` : t)
+    } catch (e) {
+      setErrorFoto(e instanceof Error ? e.message : 'Could not read the photo.')
+    } finally {
+      setLeyendoFoto(false)
     }
   }
 
@@ -209,13 +231,41 @@ export function NotaOrden(props: Props) {
           <div className="bg-card border border-border rounded-3xl p-4">
             <div className="flex items-center justify-between mb-2">
               <p className="text-sm font-semibold text-card-foreground">Paste your order list</p>
-              <button
-                onClick={pegarPortapapeles}
-                className="px-3 py-1.5 rounded-full text-xs font-semibold bg-secondary text-secondary-foreground border border-primary/20"
-              >
-                📋 Paste
-              </button>
+              <div className="flex items-center gap-2">
+                <label
+                  aria-disabled={leyendoFoto}
+                  className={`min-h-11 px-3 inline-flex items-center rounded-full text-xs font-semibold bg-secondary text-secondary-foreground border border-primary/20 ${leyendoFoto ? 'opacity-50 pointer-events-none' : 'cursor-pointer'}`}
+                >
+                  📷 Photo
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="sr-only"
+                    disabled={leyendoFoto}
+                    onChange={(e) => {
+                      leerFoto(e.target.files?.[0])
+                      e.target.value = ''
+                    }}
+                  />
+                </label>
+                <button
+                  onClick={pegarPortapapeles}
+                  className="min-h-11 px-3 rounded-full text-xs font-semibold bg-secondary text-secondary-foreground border border-primary/20"
+                >
+                  📋 Paste
+                </button>
+              </div>
             </div>
+            {leyendoFoto && (
+              <p role="status" className="mb-2 text-sm font-medium text-primary">
+                Reading the photo… this takes a few seconds.
+              </p>
+            )}
+            {errorFoto && (
+              <p role="alert" className="mb-2 text-sm font-medium text-destructive">
+                {errorFoto}
+              </p>
+            )}
             <textarea
               value={texto}
               onChange={(e) => onTextoChange(e.target.value)}
@@ -227,6 +277,7 @@ export function NotaOrden(props: Props) {
               className="w-full px-3 py-2.5 rounded-xl border border-input bg-background text-card-foreground text-[15px] font-mono leading-relaxed placeholder:text-muted-foreground/50"
             />
             <ul className="mt-3 space-y-1 text-[11px] text-muted-foreground">
+              <li>• Or tap Photo to take a picture of a handwritten list — the text appears here so you can fix it before reading.</li>
               <li>• One product per line — name, part of the name, or just the code (SKU).</li>
               <li>• Quantity anywhere on the line: <span className="font-mono">12 shampoo</span>, <span className="font-mono">shampoo x12</span>, <span className="font-mono">shampoo - 12</span>, <span className="font-mono">2 dz</span>.</li>
               <li>
@@ -583,4 +634,20 @@ export function NotaOrden(props: Props) {
       </div>
     </div>
   )
+}
+
+async function reducirImagen(archivo: File, ladoMax = 1800): Promise<Blob> {
+  try {
+    const bitmap = await createImageBitmap(archivo, { imageOrientation: 'from-image' })
+    const escala = Math.min(1, ladoMax / Math.max(bitmap.width, bitmap.height))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.round(bitmap.width * escala)
+    canvas.height = Math.round(bitmap.height * escala)
+    canvas.getContext('2d')?.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+    bitmap.close()
+    const blob = await new Promise<Blob | null>((ok) => canvas.toBlob(ok, 'image/jpeg', 0.85))
+    return blob ?? archivo
+  } catch {
+    return archivo
+  }
 }
