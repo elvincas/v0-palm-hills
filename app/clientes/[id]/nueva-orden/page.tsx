@@ -11,24 +11,7 @@ import { idbOpen, idbGetAll, idbPut, type FotoCache } from '@/lib/foto-cache'
 import { NotaOrden } from '@/components/nota-orden'
 import { aprender, aprendizajeVacio, cargarAprendizaje } from '@/lib/nota-aprendizaje'
 import { BackOrderPicker } from '@/components/back-order-picker'
-import { type BackOrderItem, esBackOrder } from '@/lib/back-order'
-
-interface LineaOrden {
-  prodId: string
-  qty: number
-  qtyEnviada?: number
-  precioFinal?: number
-  precio?: number
-  [k: string]: unknown
-}
-
-interface BackOrderAbierto {
-  id: string
-  num: number
-  estado?: string
-  lineas: LineaOrden[]
-  back_order: BackOrderItem[] | null
-}
+import { type BackOrderItem } from '@/lib/back-order'
 
 interface Cliente {
   id: string
@@ -249,11 +232,6 @@ export default function NuevaOrdenPage() {
     () => typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('bo') === '1',
   )
   const [esperando, setEsperando] = useState<BackOrderItem[]>([])
-  // "No hay": lineas sacadas de la orden por falta de mercancia, { prodId: qty }.
-  // Al enviar van a un back order nuevo, a uno abierto del cliente, o a ninguno.
-  const [noHay, setNoHay] = useState<Record<string, number>>({})
-  const [boDestino, setBoDestino] = useState<string>('nuevo')
-  const [boAbiertos, setBoAbiertos] = useState<BackOrderAbierto[]>([])
   const [vista, setVista] = useState<'2' | '3' | 'list'>(() => {
     if (typeof window === 'undefined') return '2'
     const v = localStorage.getItem('ph_columnas_orden')
@@ -276,7 +254,7 @@ export default function NuevaOrdenPage() {
   const DRAFT_KEY = `ph_draft_orden_${clienteId}`
   const [initialized, setInitialized] = useState(false)
   const [showDraftModal, setShowDraftModal] = useState(false)
-  const [pendingDraft, setPendingDraft] = useState<{ cantidades: Record<string, number>; descuentos: Record<string, number>; fecha: string; sinFecha?: boolean; noHay?: Record<string, number> } | null>(null)
+  const [pendingDraft, setPendingDraft] = useState<{ cantidades: Record<string, number>; descuentos: Record<string, number>; fecha: string; sinFecha?: boolean } | null>(null)
 
   // Como se arma la orden, se pregunta despues de elegir la fecha:
   // '' = todavia no eligio · 'manual' = catalogo · 'nota' = pegar la nota de pedido.
@@ -299,13 +277,13 @@ export default function NuevaOrdenPage() {
   // the user actually changes the order, not when initialization flips the flag.
   useEffect(() => {
     if (!initialized) return
-    if (Object.keys(cantidades).length === 0 && Object.keys(noHay).length === 0) {
+    if (Object.keys(cantidades).length === 0) {
       localStorage.removeItem(DRAFT_KEY)
     } else {
-      localStorage.setItem(DRAFT_KEY, JSON.stringify({ cantidades, descuentos, fecha, sinFecha, noHay }))
+      localStorage.setItem(DRAFT_KEY, JSON.stringify({ cantidades, descuentos, fecha, sinFecha }))
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cantidades, descuentos, fecha, sinFecha, noHay])
+  }, [cantidades, descuentos, fecha, sinFecha])
 
   // Retardo del buscador: filtrar en cada tecla sobre todo el catalogo trababa
   // la escritura en el telefono.
@@ -318,7 +296,6 @@ export default function NuevaOrdenPage() {
     if (pendingDraft) {
       setCantidades(pendingDraft.cantidades)
       setDescuentos(pendingDraft.descuentos || {})
-      setNoHay(pendingDraft.noHay || {})
       if (pendingDraft.sinFecha) {
         setSinFecha(true)
         setBackOrder(true)
@@ -412,17 +389,6 @@ export default function NuevaOrdenPage() {
         }
         const { data: c } = await supabase.from('clientes').select('id, nom, lista_precio_id').eq('id', clienteId).single()
         if (c) setCliente(c as Cliente)
-        // Back orders abiertos del cliente: destino posible de lo que "no hay".
-        supabase
-          .from('ordenes')
-          .select('id, num, estado, lineas, back_order')
-          .eq('cli', clienteId)
-          .not('back_order', 'is', null)
-          .order('num', { ascending: false })
-          .then(({ data, error }) => {
-            if (error) console.error('[v0] Error cargando back orders del cliente:', error.message)
-            else setBoAbiertos(((data || []) as BackOrderAbierto[]).filter(esBackOrder))
-          })
         // Lista de precios del cliente: sus precios pisan el precio base del
         // inventario en toda la orden (el descuento manual sigue por encima).
         if (c?.lista_precio_id) {
@@ -506,7 +472,7 @@ export default function NuevaOrdenPage() {
         if (savedDraft) {
           try {
             const draft = JSON.parse(savedDraft)
-            if (Object.keys(draft.cantidades || {}).length > 0 || Object.keys(draft.noHay || {}).length > 0) {
+            if (Object.keys(draft.cantidades || {}).length > 0) {
               setPendingDraft(draft)
               setShowDraftModal(true)
             }
@@ -793,12 +759,6 @@ export default function NuevaOrdenPage() {
       else next[prodId] = qty
       return next
     })
-    // Si vuelve a entrar a la orden, ya no esta en "no hay".
-    if (qty > 0) setNoHay((n) => {
-      if (!(prodId in n)) return n
-      const { [prodId]: _, ...resto } = n
-      return resto
-    })
     if (!entraAhora) return
     // Al entrar el producto a la orden: si esta en liquidacion, su precio
     // especial se aplica solo (sin pisar un ajuste manual ya hecho).
@@ -858,147 +818,22 @@ export default function NuevaOrdenPage() {
   const total = seleccionados.reduce((acc, { p, qty }) => acc + precioEfectivo(p) * qty, 0)
   const totalUnidades = seleccionados.reduce((acc, { qty }) => acc + qty, 0)
 
-  const faltantes = useMemo(
-    () =>
-      Object.entries(noHay)
-        .map(([prodId, qty]) => {
-          const p = prodPorId.get(prodId)
-          return p ? { p, qty } : null
-        })
-        .filter(Boolean) as { p: Producto; qty: number }[],
-    [noHay, prodPorId],
-  )
-
-  const marcarNoHay = (prodId: string) => {
-    const qty = cantidades[prodId]
-    if (!qty) return
-    setNoHay((n) => ({ ...n, [prodId]: qty }))
-    setCantidades((prev) => {
-      const { [prodId]: _, ...resto } = prev
-      return resto
-    })
-  }
-
-  const siHay = (prodId: string) => {
-    const qty = noHay[prodId]
-    if (!qty) return
-    setCantidades((prev) => ({ ...prev, [prodId]: qty }))
-    setNoHay((n) => {
-      const { [prodId]: _, ...resto } = n
-      return resto
-    })
-  }
-
-  const lineaDe = (p: Producto, qty: number) => ({
-    prodId: p.id,
-    prodNom: p.nom,
-    barcode: p.barcode || '',
-    sku: p.sku || '',
-    precio: precioBase(p),
-    precioFinal: precioEfectivo(p),
-    precioCatalogo: Number(p.precio),
-    qty,
-    qtyEnviada: qty,
-    almacen: p.almacen || almacenPrincipal(almacenes),
-  })
-
-  const totalLineas = (lineas: LineaOrden[]) =>
-    +lineas.reduce((acc, l) => acc + Number(l.precioFinal ?? l.precio ?? 0) * Number(l.qty || 0), 0).toFixed(2)
-
-  // reservado += qty solo en almacenes que llevan stock. Se acumula por id:
-  // `p.reservado` es la foto de cuando cargo la pantalla.
-  const reservar = async (supabase: ReturnType<typeof createClient>, items: { p: Producto; qty: number }[]) => {
-    for (const { p, qty } of items) {
-      if (!almacenInfo(almacenes, p.almacen || almacenPrincipal(almacenes)).lleva_stock) continue
-      await supabase.from('productos').update({ reservado: Number(p.reservado || 0) + qty }).eq('id', p.id)
-    }
-  }
-
-  const siguienteNum = async (supabase: ReturnType<typeof createClient>) => {
-    const { data: maxRow } = await supabase.from('ordenes').select('num').order('num', { ascending: false }).limit(1)
-    return (maxRow && maxRow.length ? Number(maxRow[0].num) || 0 : 0) + 1
-  }
-
-  // Lo que "no hay" va a un back order: uno nuevo o uno abierto del cliente.
-  // Devuelve el numero de la orden que lo recibio, o null si no se mando.
-  const enviarFaltantes = async (supabase: ReturnType<typeof createClient>): Promise<number | null> => {
-    if (!faltantes.length || boDestino === 'ninguno') return null
-    const items: BackOrderItem[] = faltantes.map(({ p, qty }) => ({ prodId: p.id, prodNom: p.nom, sku: p.sku || '', qty }))
-    const lineasNuevas = faltantes.map(({ p, qty }) => lineaDe(p, qty))
-
-    if (boDestino === 'nuevo') {
-      const num = await siguienteNum(supabase)
-      const { error } = await supabase.from('ordenes').insert({
-        cli: clienteId,
-        // `fecha` es NOT NULL: relleno hasta que se suelte con Release.
-        fecha: today(),
-        estado: 'Pending',
-        total: totalLineas(lineasNuevas),
-        lineas: lineasNuevas,
-        num,
-        back_order: items,
-      })
-      if (error) throw error
-      await reservar(supabase, faltantes)
-      return num
-    }
-
-    // Agregar a uno existente: se relee para no pisar cambios hechos desde otro telefono.
-    const { data: bo, error: boErr } = await supabase
-      .from('ordenes')
-      .select('id, num, estado, lineas, back_order')
-      .eq('id', boDestino)
-      .single()
-    if (boErr || !bo) throw boErr || new Error('Back order not found')
-    const lineas: LineaOrden[] = Array.isArray(bo.lineas) ? [...(bo.lineas as LineaOrden[])] : []
-    const espera: BackOrderItem[] = Array.isArray(bo.back_order) ? [...(bo.back_order as BackOrderItem[])] : []
-    for (const nueva of lineasNuevas) {
-      const i = lineas.findIndex((l) => l.prodId === nueva.prodId)
-      if (i >= 0) {
-        const qty = Number(lineas[i].qty || 0) + nueva.qty
-        lineas[i] = { ...lineas[i], qty, qtyEnviada: qty }
-      } else lineas.push(nueva)
-    }
-    for (const it of items) {
-      const i = espera.findIndex((e) => e.prodId === it.prodId)
-      if (i >= 0) espera[i] = { ...espera[i], qty: Number(espera[i].qty || 0) + it.qty }
-      else espera.push(it)
-    }
-    const { error } = await supabase
-      .from('ordenes')
-      .update({ lineas, back_order: espera, total: totalLineas(lineas) })
-      .eq('id', bo.id)
-    if (error) throw error
-    await reservar(supabase, faltantes)
-    return Number(bo.num)
-  }
-
   const handleEnviar = async () => {
-    const soloFaltantes = seleccionados.length === 0 && faltantes.length > 0
-    if (seleccionados.length === 0 && (faltantes.length === 0 || boDestino === 'ninguno')) {
+    if (seleccionados.length === 0) {
       alert('Add at least one product')
       return
     }
-    if (!soloFaltantes && (!fecha || (sinFecha && !backOrder))) {
+    if (!fecha || (sinFecha && !backOrder)) {
       alert('Select a delivery date')
       return
     }
-    if (!soloFaltantes && backOrder && esperando.length === 0) {
+    if (backOrder && esperando.length === 0) {
       alert('Choose the product this back order is waiting for')
       return
     }
     setSaving(true)
     try {
       const supabase = createClient()
-
-      if (soloFaltantes) {
-        const numBo = await enviarFaltantes(supabase)
-        localStorage.removeItem(DRAFT_KEY)
-        try { localStorage.removeItem(NOTA_KEY) } catch {}
-        alert(boDestino === 'nuevo' ? `Back order #${numBo} created.` : `Added to back order #${numBo}.`)
-        router.push(`/clientes/${clienteId}`)
-        return
-      }
 
       const lineasDetalle = seleccionados.map(({ p, qty }) => ({
         prodId: p.id,
@@ -1049,20 +884,9 @@ export default function NuevaOrdenPage() {
         await supabase.from('productos').update({ reservado: nuevoReservado }).eq('id', p.id)
       }
 
-      // La orden ya quedo guardada: si falla el back order se avisa aparte
-      // en vez de reintentar todo (duplicaria la orden).
-      let avisoBo = ''
-      try {
-        const numBo = await enviarFaltantes(supabase)
-        if (numBo != null) avisoBo = boDestino === 'nuevo' ? `\nMissing items: back order #${numBo} created.` : `\nMissing items added to back order #${numBo}.`
-      } catch (e) {
-        console.log('[v0] Error saving missing items to back order:', e)
-        avisoBo = '\nCould not save the missing items to a back order. Add them from the Back Orders tab.'
-      }
-
       localStorage.removeItem(DRAFT_KEY)
       try { localStorage.removeItem(NOTA_KEY) } catch {}
-      alert((backOrder ? `Order #${num} created. It's on hold in Back Orders.` : `Order #${num} created. It's pending in Orders.`) + avisoBo)
+      alert(backOrder ? `Order #${num} created. It's on hold in Back Orders.` : `Order #${num} created. It's pending in Orders.`)
       router.push(`/clientes/${clienteId}`)
     } catch (error) {
       console.log('[v0] Error creating order:', error)
@@ -1708,8 +1532,8 @@ export default function NuevaOrdenPage() {
               <p className="text-xl font-bold text-primary truncate">{fmt(total)}</p>
             </div>
             <button
-                  onClick={() => setReviewing(true)}
-                  disabled={seleccionados.length === 0 && faltantes.length === 0}
+              onClick={() => setReviewing(true)}
+              disabled={seleccionados.length === 0}
               className="shrink-0 px-5 py-3 rounded-xl bg-primary text-primary-foreground font-bold disabled:opacity-50 shadow-md"
             >
               Review order
@@ -1819,17 +1643,7 @@ export default function NuevaOrdenPage() {
                         </p>
                         {excede && <p className="text-[10px] text-destructive">Exceeds available ({disp})</p>}
                       </div>
-                      <div className="shrink-0 flex flex-col items-end gap-1">
-                        <p className="text-sm font-bold text-card-foreground">{fmt(precioEfectivo(p) * qty)}</p>
-                        <button
-                          type="button"
-                          onClick={() => marcarNoHay(p.id)}
-                          aria-label={`Mark ${p.nom} as not available`}
-                          className="min-h-9 px-3 rounded-full border border-[#e6c98f] bg-[#fdf0dc] text-[#8a6420] text-xs font-bold active:scale-95 transition-transform"
-                        >
-                          None (0)
-                        </button>
-                      </div>
+                      <p className="text-sm font-bold text-card-foreground">{fmt(precioEfectivo(p) * qty)}</p>
                     </div>
                   )
                 })}
@@ -1840,71 +1654,7 @@ export default function NuevaOrdenPage() {
                 <span className="text-xl font-bold text-primary">{fmt(total)}</span>
               </div>
 
-              {/* No hay: lo que salio de la orden y a donde va */}
-              {faltantes.length > 0 && (
-                <div className="mb-4 rounded-2xl border border-[#e6c98f] bg-[#fdf0dc]/40 p-3">
-                  <p className="text-sm font-bold text-card-foreground">Not available ({faltantes.length})</p>
-                  <p className="text-[11px] text-muted-foreground mb-2">Not included in this order.</p>
-                  <div className="flex flex-col gap-1.5 mb-3">
-                    {faltantes.map(({ p, qty }) => (
-                      <div key={p.id} className="flex items-center gap-2 bg-background rounded-xl p-2 border border-border">
-                        <div className="w-9 h-9 rounded-lg bg-white flex items-center justify-center text-base shrink-0 overflow-hidden opacity-60">
-                          {p.foto ? <img src={p.foto} alt="" className="w-full h-full object-contain" /> : p.icon || '📦'}
-                        </div>
-                        <div className="flex-1 min-w-0">
-                          <p className="text-[13px] font-medium text-muted-foreground line-through uppercase break-words leading-snug">{p.nom}</p>
-                          <p className="text-[11px] text-muted-foreground"><span className="font-mono">{p.sku || '—'}</span> · wanted × {qty}</p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => siHay(p.id)}
-                          className="shrink-0 min-h-9 px-3 rounded-full bg-secondary text-secondary-foreground text-xs font-bold"
-                        >
-                          Undo
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                  <fieldset>
-                    <legend className="text-[11px] font-bold uppercase tracking-wider text-[#8a6420] mb-1.5">Send to back order</legend>
-                    <div className="flex flex-col gap-1.5">
-                      {[
-                        { id: 'nuevo', label: 'Create new back order', sub: 'Held in Back Orders until it arrives' },
-                        ...boAbiertos.map((o) => ({
-                          id: o.id,
-                          label: `Add to back order #${o.num}`,
-                          sub: `${(o.back_order || []).length} item${(o.back_order || []).length === 1 ? '' : 's'} waiting · ${(o.back_order || []).slice(0, 2).map((b) => b.prodNom).join(', ')}`,
-                        })),
-                        { id: 'ninguno', label: 'No back order', sub: 'Just leave them out' },
-                      ].map((op) => {
-                        const activo = boDestino === op.id
-                        return (
-                          <label
-                            key={op.id}
-                            className={`flex items-center gap-3 min-h-11 px-3 py-2 rounded-xl border cursor-pointer ${activo ? 'border-primary bg-primary/10' : 'border-border bg-background'}`}
-                          >
-                            <input
-                              type="radio"
-                              name="bo-destino"
-                              value={op.id}
-                              checked={activo}
-                              onChange={() => setBoDestino(op.id)}
-                              className="w-4 h-4 accent-primary shrink-0"
-                            />
-                            <span className="min-w-0">
-                              <span className="block text-sm font-semibold text-card-foreground">{op.label}</span>
-                              <span className="block text-[11px] text-muted-foreground truncate">{op.sub}</span>
-                            </span>
-                          </label>
-                        )
-                      })}
-                    </div>
-                  </fieldset>
-                </div>
-              )}
-
               {/* Back order: retener la orden hasta que llegue un producto */}
-              {seleccionados.length > 0 && (
               <div className={`mb-4 rounded-2xl border p-3 ${backOrder ? 'border-[#e6c98f] bg-[#fdf0dc]/40' : 'border-border bg-background'}`}>
                 <button
                   type="button"
@@ -1946,7 +1696,6 @@ export default function NuevaOrdenPage() {
                   </div>
                 )}
               </div>
-              )}
 
               <div className="flex gap-2">
                 <button
@@ -1960,7 +1709,7 @@ export default function NuevaOrdenPage() {
                   disabled={saving}
                   className="flex-1 px-4 py-3 rounded-xl bg-primary text-primary-foreground font-bold disabled:opacity-60"
                 >
-                  {saving ? 'Submitting...' : seleccionados.length === 0 && faltantes.length > 0 ? 'Save back order' : 'Submit order'}
+                  {saving ? 'Submitting...' : 'Submit order'}
                 </button>
               </div>
             </div>
