@@ -3831,11 +3831,23 @@ const Facturas = () => {
     ).slice(0, 50);
   };
 
+  // Busqueda por monto (2026-12-16): "245", "$245.30", "1,245.3". Sin
+  // decimales compara la parte entera ($245 = 245.00 a 245.99); con decimales,
+  // el monto formateado a 2 decimales empieza con lo escrito ("245.3" = 245.30
+  // a 245.39). Compara el total y tambien el saldo pendiente.
+  const montoQ = q.trim().replace(/[$,\s]/g, "");
+  const esMonto = /^\d+(\.\d{0,2})?$/.test(montoQ);
+  const coincideMonto = (n: number) => {
+    if (!(n > 0)) return false;
+    if (!montoQ.includes(".")) return String(Math.floor(n + 0.0001)) === String(Number(montoQ));
+    return n.toFixed(2).startsWith(montoQ.replace(/^0+(?=\d)/, ""));
+  };
   const filtered = q
     ? facturas.filter(
         (f) =>
           f.cli.toLowerCase().includes(q.toLowerCase()) ||
-          String(f.num).includes(q)
+          String(f.num).includes(q) ||
+          (esMonto && (coincideMonto(Number(f.total)) || coincideMonto(saldoDeFactura(f))))
       )
     : facturas;
 
@@ -4234,7 +4246,7 @@ const Facturas = () => {
           <input
             value={q}
             onChange={(e) => setQ(e.target.value)}
-            placeholder="Search invoices..."
+            placeholder="Client, invoice # or amount..."
             autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
             className="w-full px-3 py-2.5 pr-8 rounded-xl border border-input bg-card text-card-foreground text-base outline-none focus:ring-2 focus:ring-ring"
           />
