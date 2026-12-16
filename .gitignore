@@ -18,3 +18,7 @@ node_modules
 
 # PDFs generados por los scripts de prueba
 scripts/*.pdf
+
+# Ajustes locales de Claude Code (tienen credenciales)
+.claude/settings.local.json
+.claude/scheduled_tasks.lock

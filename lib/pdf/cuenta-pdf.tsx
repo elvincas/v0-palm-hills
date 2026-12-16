@@ -401,3 +401,87 @@ export async function renderNotaCreditoPdf(d: DatosNotaCredito): Promise<Buffer>
 
   return await renderToBuffer(doc);
 }
+
+// ───────────────────────── Remito ─────────────────────────
+// Faltaba: era el ultimo documento con window.print(), y en Safari de iPhone
+// el boton Print no abria nada. Sin precios, igual que en pantalla.
+
+export interface LineaRemito {
+  prodNom: string;
+  sku?: string;
+  qty: number;
+}
+
+export interface DatosRemito extends Encabezado {
+  num: number;
+  ordenNum: number;
+  fecha: string; // MM/DD/YYYY
+  cliente: string;
+  almacen?: string;
+  lineas: LineaRemito[];
+  mensaje?: string;
+}
+
+export async function renderRemitoPdf(d: DatosRemito): Promise<Buffer> {
+  const total = d.lineas.reduce((a, l) => a + l.qty, 0);
+  const nombre = d.empresaNombre || "Palm Hills";
+
+  const doc = (
+    <Document title={`Remito #${d.num}`}>
+      <Page size="LETTER" style={s.page}>
+        <Marco
+          e={d}
+          titulo={`REMITO #${d.num}`}
+          num={`Order #${d.ordenNum}`}
+          sub={`${d.fecha}${d.almacen ? `  ·  Pickup Confirmation - ${d.almacen}` : ""}`}
+          pie={`Remito #${d.num}  ·  Order #${d.ordenNum}  ·  ${d.fecha}  ·  ${nombre}`}
+        />
+
+        <View style={s.partyRow} wrap={false}>
+          <View>
+            <Text style={s.lbl}>Prepared for</Text>
+            <Text style={[s.cliNom, { fontSize: 12 }]}>{d.cliente.toUpperCase()}</Text>
+          </View>
+        </View>
+
+        <View style={[s.colsRow, { borderBottomColor: GREEN, paddingTop: 16 }]} fixed>
+          <Text style={[s.colTh, { width: 90 }]}>SKU</Text>
+          <Text style={[s.cProd, s.colTh]}>Product</Text>
+          <Text style={[s.cQty, s.colTh]}>Qty</Text>
+          <Text style={[s.cQty, s.colTh]}>Check</Text>
+        </View>
+        {d.lineas.map((l, i) => (
+          <View key={i} style={s.row} wrap={false}>
+            <Text style={{ width: 90, fontFamily: "Courier-Bold", fontSize: 8.5, color: GREEN }}>{l.sku || "-"}</Text>
+            <Text style={[s.cProd, { fontSize: 9, color: "#333" }]}>{l.prodNom.toUpperCase()}</Text>
+            <Text style={[s.cQty, { fontFamily: "Helvetica-Bold", color: INK }]}>{l.qty}</Text>
+            <View style={{ width: 44, alignItems: "center" }}>
+              <View style={{ width: 11, height: 11, borderWidth: 1, borderColor: "#bbb", borderRadius: 2 }} />
+            </View>
+          </View>
+        ))}
+        <View style={[s.totalRow, { borderTopWidth: 1.5, borderTopColor: GREEN, marginTop: -1 }]} wrap={false}>
+          <Text style={[s.totalLbl, { textAlign: "right", paddingRight: 10, color: "#666" }]}>Total units</Text>
+          <Text style={[s.cQty, { fontFamily: "Helvetica-Bold", fontSize: 10, color: GREEN }]}>{total}</Text>
+          <View style={{ width: 44 }} />
+        </View>
+
+        <View wrap={false}>
+          <View style={s.firmas}>
+            <View style={{ flex: 1 }}>
+              <View style={s.firmaCampo} />
+              <Text style={s.firmaLbl}>Received by</Text>
+            </View>
+            <View style={{ flex: 1 }}>
+              <View style={s.firmaCampo} />
+              <Text style={s.firmaLbl}>Date</Text>
+            </View>
+          </View>
+          {d.mensaje ? <Text style={s.mensaje}>{d.mensaje}</Text> : null}
+        </View>
+      </Page>
+    </Document>
+  );
+
+  return await renderToBuffer(doc);
+}

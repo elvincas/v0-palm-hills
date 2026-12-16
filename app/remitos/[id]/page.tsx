@@ -6,6 +6,7 @@ import { createClient } from '@/lib/supabase/client'
 import { BackButton } from '@/components/back-button'
 import { type Empresa, EMPRESA_DEFAULT } from '@/lib/empresa'
 import { type Almacen, almacenInfo } from '@/lib/almacenes'
+import { compartirPdf } from '@/lib/compartir-pdf'
 
 interface LineaOrden {
   prodId: string
@@ -42,6 +43,15 @@ export default function RemitoPage() {
   const [loading, setLoading] = useState(true)
   const [empresa, setEmpresa] = useState<Empresa>(EMPRESA_DEFAULT)
   const [almacenes, setAlmacenes] = useState<Almacen[]>([])
+  // PDF del servidor + share sheet (Print / Save to Files): window.print() no
+  // abre nada en Safari de iPhone.
+  const [generandoPdf, setGenerandoPdf] = useState(false)
+  const handlePrint = async () => {
+    if (generandoPdf || !remito) return
+    setGenerandoPdf(true)
+    await compartirPdf(`/api/remitos/${remito.id}/pdf`, `Remito-${remito.num}.pdf`)
+    setGenerandoPdf(false)
+  }
 
   useEffect(() => {
     const load = async () => {
@@ -102,10 +112,11 @@ export default function RemitoPage() {
         <BackButton fallback="/?tab=fact" />
         <div className="flex-1" />
         <button
-          onClick={() => window.print()}
-          className="flex items-center gap-1.5 bg-[#4a6741] hover:bg-[#3d5636] text-white text-sm font-semibold px-4 py-2 rounded-xl transition-colors"
+          onClick={handlePrint}
+          disabled={generandoPdf}
+          className="flex items-center gap-1.5 bg-[#4a6741] hover:bg-[#3d5636] text-white text-sm font-semibold px-4 py-2 rounded-xl transition-colors disabled:opacity-50"
         >
-          🖨️ Print / PDF
+          {generandoPdf ? 'Generating...' : '🖨️ Print / PDF'}
         </button>
       </div>
 
