@@ -316,10 +316,31 @@ interface LineaCompra {
   almacen?: string;
 }
 
+// Vendors (2026-12-22): a quien se le compra. Un producto puede tener varios
+// (producto_vendors); el principal decide en que orden sugerida cae.
+interface Vendor {
+  id: string;
+  nombre: string;
+  contacto?: string | null;
+  telefono?: string | null;
+  email?: string | null;
+  notas?: string | null;
+  created_at?: string;
+}
+
+interface ProductoVendor {
+  producto_id: string;
+  vendor_id: string;
+  principal: boolean;
+  ultimo_costo?: number | null;
+  ultima_compra?: string | null;
+}
+
 interface Compra {
   id: string;
   num: number;
   proveedor: string;
+  vendor_id?: string | null;
   num_factura_proveedor?: string;
   fecha: string;
   total: number;
@@ -724,6 +745,13 @@ interface DataContextType {
   compras: Compra[];
   addCompra: (c: Omit<Compra, "id" | "num">) => Promise<void>;
   deleteCompra: (id: string) => Promise<void>;
+  vendors: Vendor[];
+  productoVendors: ProductoVendor[];
+  addVendor: (v: Omit<Vendor, "id">) => Promise<Vendor>;
+  updateVendor: (id: string, v: Omit<Vendor, "id">) => Promise<void>;
+  deleteVendor: (id: string) => Promise<void>;
+  setProductoVendor: (prodId: string, vendorId: string, activo: boolean) => Promise<void>;
+  setVendorPrincipal: (prodId: string, vendorId: string) => Promise<void>;
   vendedores: Vendedor[];
   addVendedor: (v: Omit<Vendedor, "id">) => Promise<Vendedor>;
   updateVendedor: (id: string, v: Omit<Vendedor, "id">) => Promise<void>;
@@ -771,6 +799,8 @@ const DataProvider = ({ children }: { children: ReactNode }) => {
   const [categorias, setCategorias] = useState<Categoria[]>([]);
   const [vendedores, setVendedores] = useState<Vendedor[]>([]);
   const [faltantes, setFaltantes] = useState<Faltante[]>([]);
+  const [vendors, setVendors] = useState<Vendor[]>([]);
+  const [productoVendors, setProductoVendors] = useState<ProductoVendor[]>([]);
   const [almacenes, setAlmacenes] = useState<Almacen[]>([]);
   const [empresa, setEmpresa] = useState<Empresa>(EMPRESA_DEFAULT);
   const [cotizaciones, setCotizaciones] = useState<Cotizacion[]>([]);
@@ -875,7 +905,9 @@ const DataProvider = ({ children }: { children: ReactNode }) => {
     table: string,
     cols: string,
     orderCol: string,
-    ascending: boolean
+    ascending: boolean,
+    // Columna de desempate unica; producto_vendors no tiene "id" (PK compuesta).
+    tiebreak = "id"
   ): Promise<T[]> => {
     const rows: T[] = [];
     let from = 0;
@@ -888,7 +920,7 @@ const DataProvider = ({ children }: { children: ReactNode }) => {
         // importacion masiva deja el mismo created_at en miles de productos),
         // el orden entre paginas no es estable y .range() puede duplicar
         // filas en una pagina y saltarse otras.
-        .order("id", { ascending: true })
+        .order(tiebreak, { ascending: true })
         .range(from, from + PAGE_SIZE - 1);
       if (error || !data) break;
       rows.push(...(data as T[]));
@@ -900,7 +932,7 @@ const DataProvider = ({ children }: { children: ReactNode }) => {
 
   const loadAll = async () => {
     try {
-      const [c, p, f, nc, o, r, e, ev, lp, ga, co, cat, ven, falt, alm, emp, cotz, rec] = await Promise.all([
+      const [c, p, f, nc, o, r, e, ev, lp, ga, co, cat, ven, falt, alm, emp, cotz, rec, vnd, pvnd] = await Promise.all([
         selectAll<Cliente>("clientes", CLIENTE_COLS, "created_at", false),
         selectAll<Producto>("productos", PRODUCTO_COLS, "created_at", false),
         selectAll<Factura>("facturas", "*", "num", false),
@@ -919,6 +951,8 @@ const DataProvider = ({ children }: { children: ReactNode }) => {
         supabase.from("empresa").select("*").eq("id", 1).maybeSingle(),
         selectAll<Cotizacion>("cotizaciones", "*", "num", false),
         selectAll<Recibo>("recibos", "*", "num", false),
+        selectAll<Vendor>("vendors", "*", "nombre", true),
+        selectAll<ProductoVendor>("producto_vendors", "producto_id, vendor_id, principal, ultimo_costo, ultima_compra", "producto_id", true, "vendor_id"),
       ]);
       setClientes(c);
       setProductos(p.map((row) => ({ ...row, etiquetas: row.etiquetas || [], categorias: row.categorias || {} })));
@@ -934,6 +968,8 @@ const DataProvider = ({ children }: { children: ReactNode }) => {
       setCompras(co.map((row) => ({ ...row, lineas: row.lineas || [] })));
       setVendedores(ven);
       setFaltantes(falt);
+      setVendors(vnd);
+      setProductoVendors(pvnd);
       setAlmacenes(alm);
       if (emp.data) setEmpresa(emp.data as Empresa);
       setCotizaciones(cotz.map((row) => ({ ...row, lineas: row.lineas || [] })));
@@ -1542,7 +1578,91 @@ const DataProvider = ({ children }: { children: ReactNode }) => {
     );
     await ajustarInventario(c.lineas.map((l) => ({ prodId: l.prodId, deltaStock: Number(l.qty) || 0 })));
 
+    // Cada compra le asigna el vendor a los productos que trae (con su ultimo
+    // costo), asi la asignacion se va llenando sola con el uso. Si el producto
+    // no tenia vendor principal, este pasa a serlo.
+    if (c.vendor_id) {
+      const filas: ProductoVendor[] = Array.from(new Map(c.lineas.map((l) => [l.prodId, l])).values()).map((l) => {
+        const yaTienePrincipal = productoVendors.some((pv) => pv.producto_id === l.prodId && pv.principal && pv.vendor_id !== c.vendor_id);
+        const actual = productoVendors.find((pv) => pv.producto_id === l.prodId && pv.vendor_id === c.vendor_id);
+        return {
+          producto_id: l.prodId,
+          vendor_id: c.vendor_id as string,
+          principal: actual?.principal || !yaTienePrincipal,
+          ultimo_costo: l.costoUnitario,
+          ultima_compra: c.fecha,
+        };
+      });
+      const { error: pvError } = await supabase.from("producto_vendors").upsert(filas, { onConflict: "producto_id,vendor_id" });
+      if (!pvError) {
+        setProductoVendors((prev) => [
+          ...prev.filter((pv) => !(pv.vendor_id === c.vendor_id && filas.some((x) => x.producto_id === pv.producto_id))),
+          ...filas,
+        ]);
+      }
+    }
+
     await logAct(`Purchase #${num} from ${c.proveedor}: ${c.lineas.length} product(s), ${fmt(c.total)}`);
+  };
+
+  // --- Vendors ---
+  const addVendor = async (v: Omit<Vendor, "id">) => {
+    const { data, error } = await supabase.from("vendors").insert({ ...v, nombre: v.nombre.trim() }).select().single();
+    if (error) throw new Error(error.message);
+    setVendors((prev) => [...prev, data as Vendor].sort((a, b) => a.nombre.localeCompare(b.nombre, "en")));
+    await logAct(`Vendor created: ${v.nombre}`);
+    return data as Vendor;
+  };
+
+  const updateVendor = async (id: string, v: Omit<Vendor, "id">) => {
+    const { data, error } = await supabase.from("vendors").update({ ...v, nombre: v.nombre.trim() }).eq("id", id).select().single();
+    if (error) throw new Error(error.message);
+    setVendors((prev) => prev.map((x) => (x.id === id ? (data as Vendor) : x)).sort((a, b) => a.nombre.localeCompare(b.nombre, "en")));
+  };
+
+  const deleteVendor = async (id: string) => {
+    const nombre = vendors.find((x) => x.id === id)?.nombre || "";
+    const { error } = await supabase.from("vendors").delete().eq("id", id);
+    if (error) throw new Error(error.message);
+    setVendors((prev) => prev.filter((x) => x.id !== id));
+    setProductoVendors((prev) => prev.filter((pv) => pv.vendor_id !== id));
+    await logAct(`Vendor deleted: ${nombre}`);
+  };
+
+  // Agrega o quita UN vendor de UN producto. El primer vendor de un producto
+  // queda como principal; si se quita el principal, el siguiente toma su lugar.
+  const setProductoVendor = async (prodId: string, vendorId: string, activo: boolean) => {
+    const delProducto = productoVendors.filter((pv) => pv.producto_id === prodId);
+    if (activo) {
+      if (delProducto.some((pv) => pv.vendor_id === vendorId)) return;
+      const fila: ProductoVendor = { producto_id: prodId, vendor_id: vendorId, principal: !delProducto.some((pv) => pv.principal) };
+      const { error } = await supabase.from("producto_vendors").insert(fila);
+      if (error) throw new Error(error.message);
+      setProductoVendors((prev) => [...prev, fila]);
+    } else {
+      const quitado = delProducto.find((pv) => pv.vendor_id === vendorId);
+      if (!quitado) return;
+      const { error } = await supabase.from("producto_vendors").delete().eq("producto_id", prodId).eq("vendor_id", vendorId);
+      if (error) throw new Error(error.message);
+      const resto = delProducto.filter((pv) => pv.vendor_id !== vendorId);
+      const heredero = quitado.principal && resto.length ? resto[0] : null;
+      if (heredero) {
+        await supabase.from("producto_vendors").update({ principal: true }).eq("producto_id", prodId).eq("vendor_id", heredero.vendor_id);
+      }
+      setProductoVendors((prev) =>
+        prev
+          .filter((pv) => !(pv.producto_id === prodId && pv.vendor_id === vendorId))
+          .map((pv) => (heredero && pv.producto_id === prodId && pv.vendor_id === heredero.vendor_id ? { ...pv, principal: true } : pv))
+      );
+    }
+  };
+
+  const setVendorPrincipal = async (prodId: string, vendorId: string) => {
+    const { error: e1 } = await supabase.from("producto_vendors").update({ principal: false }).eq("producto_id", prodId).neq("vendor_id", vendorId);
+    if (e1) throw new Error(e1.message);
+    const { error: e2 } = await supabase.from("producto_vendors").update({ principal: true }).eq("producto_id", prodId).eq("vendor_id", vendorId);
+    if (e2) throw new Error(e2.message);
+    setProductoVendors((prev) => prev.map((pv) => (pv.producto_id === prodId ? { ...pv, principal: pv.vendor_id === vendorId } : pv)));
   };
 
   const deleteCompra = async (id: string) => {
@@ -1854,6 +1974,13 @@ const DataProvider = ({ children }: { children: ReactNode }) => {
     compras,
     addCompra,
     deleteCompra,
+    vendors,
+    productoVendors,
+    addVendor,
+    updateVendor,
+    deleteVendor,
+    setProductoVendor,
+    setVendorPrincipal,
     vendedores,
     addVendedor,
     updateVendedor,
@@ -2331,28 +2458,58 @@ const RutaHoyCard = () => {
 };
 
 // ══════════════════════════════════════════════════════════════════
-// Smart Reorder (2026-07-27): compra sugerida cruzando stock minimo +
-// velocidad de venta de 30 dias + faltantes de picks. La seleccion se
-// comparte como texto (share sheet / portapapeles) para mandarla al
-// proveedor; al llegar la mercancia se registra en Purchases como siempre.
+// Reorder por vendor (2026-12-22, reemplaza al Smart Reorder de 30 dias).
+// Demanda = vendido (facturas) + faltante (Missing Stock) en el periodo
+// elegido. Promedio mensual × meses a cubrir (minimo: el `min` del producto)
+// − disponible (stock − reservado) = lo que hay que pedir. Cada producto cae
+// con su vendor principal, o en "No vendor". La orden se comparte como texto;
+// la compra se registra en Purchases cuando llega la mercancia.
 // ══════════════════════════════════════════════════════════════════
-interface SugerenciaReorder {
+interface LineaReorder {
   p: Producto;
-  demanda: number;
-  minEff: number;
-  stock: number;
+  vendido: number;
+  faltante: number;
+  porMes: number;
+  disponible: number;
   sugerido: number;
+  costo: number;
+  /** Vendor principal (null = sin vendor asignado). */
+  vendorId: string | null;
+  /** Todos los vendors del producto, principal primero. */
+  vendorIds: string[];
 }
 
-const calcReorder = (productos: Producto[], facturas: Factura[], faltantes: Faltante[], almacenes: Almacen[]): SugerenciaReorder[] => {
+const REORDER_PERIODOS = [
+  { m: 1, label: "1M" },
+  { m: 2, label: "2M" },
+  { m: 3, label: "3M" },
+  { m: 6, label: "6M" },
+  { m: 12, label: "1Y" },
+];
+const REORDER_CUBRIR = [
+  { m: 0.5, label: "2 wk" },
+  { m: 1, label: "1 mo" },
+  { m: 2, label: "2 mo" },
+  { m: 3, label: "3 mo" },
+];
+
+const calcReorderVendors = (
+  productos: Producto[],
+  facturas: Factura[],
+  faltantes: Faltante[],
+  almacenes: Almacen[],
+  productoVendors: ProductoVendor[],
+  meses: number,
+  cubrir: number
+): LineaReorder[] => {
   const d = new Date();
-  d.setDate(d.getDate() - 30);
-  const hace30 = d.toISOString().slice(0, 10);
+  d.setMonth(d.getMonth() - meses);
+  const desde = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 
   const ventaSku: Record<string, number> = {};
   const ventaNom: Record<string, number> = {};
   for (const f of facturas) {
-    if ((f.fecha || "") < hace30) continue;
+    if ((f.fecha || "") < desde) continue;
     for (const l of f.lineas || []) {
       const qty = Number(l.qty) || 0;
       if (l.sku) {
@@ -2364,41 +2521,118 @@ const calcReorder = (productos: Producto[], facturas: Factura[], faltantes: Falt
   }
   const faltProd: Record<string, number> = {};
   for (const ft of faltantes) {
-    if ((ft.fecha || "") < hace30 || !ft.prod_id) continue;
+    if ((ft.fecha || "") < desde || !ft.prod_id) continue;
     faltProd[ft.prod_id] = (faltProd[ft.prod_id] || 0) + (Number(ft.qty) || 0);
   }
+  const pvPorProd = new Map<string, ProductoVendor[]>();
+  for (const pv of productoVendors) {
+    const arr = pvPorProd.get(pv.producto_id) || [];
+    arr.push(pv);
+    pvPorProd.set(pv.producto_id, arr);
+  }
 
-  const out: SugerenciaReorder[] = [];
+  const out: LineaReorder[] = [];
   for (const p of productos) {
     if (!almacenInfo(almacenes, p.almacen || almacenPrincipal(almacenes)).lleva_stock) continue;
     const key = `${(p.sku || "").trim().toLowerCase()}|${p.almacen || "palmhills"}`;
-    const demanda = (p.sku ? ventaSku[key] : undefined) ?? ventaNom[p.nom] ?? 0;
-    const demandaTotal = demanda + (faltProd[p.id] || 0);
-    const minEff = Number(p.min || 5);
-    const stock = Number(p.stock) || 0;
-    if (stock > minEff && demandaTotal <= stock) continue;
-    const sugerido = Math.max(minEff * 2, Math.ceil(demandaTotal)) - stock;
+    const vendido = (p.sku ? ventaSku[key] : undefined) ?? ventaNom[p.nom] ?? 0;
+    const faltante = faltProd[p.id] || 0;
+    const total = vendido + faltante;
+    if (total <= 0) continue; // sin movimiento en el periodo: no se repone
+    const porMes = total / meses;
+    const disponible = (Number(p.stock) || 0) - (Number(p.reservado) || 0);
+    const objetivo = Math.max(Math.ceil(porMes * cubrir), Number(p.min || 0));
+    const sugerido = objetivo - disponible;
     if (sugerido <= 0) continue;
-    out.push({ p, demanda: demandaTotal, minEff, stock, sugerido });
+    const pvs = [...(pvPorProd.get(p.id) || [])].sort((a, b) => Number(b.principal) - Number(a.principal));
+    const principal = pvs[0] || null;
+    out.push({
+      p,
+      vendido,
+      faltante,
+      porMes,
+      disponible,
+      sugerido,
+      costo: Number(principal?.ultimo_costo ?? p.costo) || 0,
+      vendorId: principal?.vendor_id || null,
+      vendorIds: pvs.map((x) => x.vendor_id),
+    });
   }
-  return out.sort((a, b) => a.stock / a.minEff - b.stock / b.minEff);
+  return out.sort((a, b) => a.p.nom.localeCompare(b.p.nom, "en"));
 };
 
-const ReorderModal = ({ onClose }: { onClose: () => void }) => {
-  const { productos, facturas, faltantes, almacenes, empresa } = useData();
-  const { t } = useLang();
-  const sugerencias = useMemo(() => calcReorder(productos, facturas, faltantes, almacenes), [productos, facturas, faltantes, almacenes]);
-  // Preseleccionados: los que ya estan en o bajo el minimo
-  const [sel, setSel] = useState<Record<string, boolean>>(() =>
-    Object.fromEntries(sugerencias.map((s) => [s.p.id, s.stock <= s.minEff]))
-  );
+const iniciales = (nombre: string) =>
+  nombre
+    .split(/[\s&]+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((w) => w[0]!.toUpperCase())
+    .join("") || "?";
 
-  const seleccionados = sugerencias.filter((s) => sel[s.p.id]);
+const SegPills = <T extends number>({ opciones, valor, onChange }: { opciones: { m: T; label: string }[]; valor: T; onChange: (v: T) => void }) => (
+  <div className="flex bg-muted rounded-xl p-1 gap-0.5 mb-3">
+    {opciones.map((o) => (
+      <button
+        key={o.label}
+        onClick={() => onChange(o.m)}
+        className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition-all ${valor === o.m ? "bg-card text-card-foreground shadow-sm" : "text-muted-foreground"}`}
+      >
+        {o.label}
+      </button>
+    ))}
+  </div>
+);
+
+const SIN_VENDOR = "__none__";
+
+const ReorderModal = ({ onClose, vendorInicial }: { onClose: () => void; vendorInicial?: string | null }) => {
+  const { productos, facturas, faltantes, almacenes, empresa, vendors, productoVendors, setProductoVendor, readOnly } = useData();
+  const { t } = useLang();
+  const [meses, setMeses] = useState(3);
+  const [cubrir, setCubrir] = useState(1);
+  const [abierto, setAbierto] = useState<string | null>(vendorInicial ?? null);
+  const [qtys, setQtys] = useState<Record<string, number>>({});
+  // Mover un producto a otro de sus vendors solo para esta orden (no cambia el principal)
+  const [movido, setMovido] = useState<Record<string, string>>({});
+
+  const lineas = useMemo(
+    () => calcReorderVendors(productos, facturas, faltantes, almacenes, productoVendors, meses, cubrir),
+    [productos, facturas, faltantes, almacenes, productoVendors, meses, cubrir]
+  );
+  // Al cambiar el periodo o la cobertura, las cantidades vuelven a la sugerencia
+  useEffect(() => setQtys({}), [meses, cubrir]);
+
+  const vendorDe = (l: LineaReorder) => movido[l.p.id] ?? l.vendorId ?? SIN_VENDOR;
+  const qtyDe = (l: LineaReorder) => qtys[l.p.id] ?? l.sugerido;
+
+  const grupos = useMemo(() => {
+    const map = new Map<string, LineaReorder[]>();
+    for (const l of lineas) {
+      const k = vendorDe(l);
+      map.set(k, [...(map.get(k) || []), l]);
+    }
+    const resumen = (k: string, ls: LineaReorder[]) => ({
+      k,
+      lineas: ls,
+      unidades: ls.reduce((a, l) => a + qtyDe(l), 0),
+      monto: ls.reduce((a, l) => a + qtyDe(l) * l.costo, 0),
+    });
+    const conVendor = vendors.filter((v) => map.has(v.id)).map((v) => resumen(v.id, map.get(v.id)!));
+    conVendor.sort((a, b) => b.monto - a.monto);
+    return { conVendor, sinVendor: map.has(SIN_VENDOR) ? resumen(SIN_VENDOR, map.get(SIN_VENDOR)!) : null };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lineas, vendors, movido, qtys]);
+
+  const vendorNombre = (id: string) => (id === SIN_VENDOR ? t("No vendor assigned") : vendors.find((v) => v.id === id)?.nombre || "?");
+  const grupoAbierto = abierto ? (abierto === SIN_VENDOR ? grupos.sinVendor : grupos.conVendor.find((g) => g.k === abierto)) : null;
+  const vendorAbierto = abierto && abierto !== SIN_VENDOR ? vendors.find((v) => v.id === abierto) : null;
 
   const compartir = async () => {
-    if (!seleccionados.length) return;
-    const lineas = seleccionados.map((s) => `• ${s.p.sku ? s.p.sku + " — " : ""}${s.p.nom.toUpperCase()} × ${s.sugerido}`);
-    const texto = `${t("Purchase order")} — ${empresa.nombre} — ${fdate(today())}\n(${t("suggested by sales & minimums")})\n\n${lineas.join("\n")}`;
+    if (!grupoAbierto || !vendorAbierto) return;
+    const conQty = grupoAbierto.lineas.filter((l) => qtyDe(l) > 0);
+    if (!conQty.length) return;
+    const lineasTxt = conQty.map((l) => `• ${l.p.sku ? l.p.sku + " — " : ""}${l.p.nom.toUpperCase()} × ${qtyDe(l)}`);
+    const texto = `${t("Purchase order")} — ${empresa.nombre} — ${fdate(today())}\n${t("To")}: ${vendorAbierto.nombre}\n\n${lineasTxt.join("\n")}`;
     try {
       if (navigator.share) {
         await navigator.share({ text: texto });
@@ -2416,59 +2650,165 @@ const ReorderModal = ({ onClose }: { onClose: () => void }) => {
     }
   };
 
+  const asignar = async (prodId: string, vendorId: string) => {
+    try {
+      await setProductoVendor(prodId, vendorId, true);
+    } catch (err) {
+      alert("Error: " + (err instanceof Error ? err.message : String(err)));
+    }
+  };
+
+  const Avatar = ({ k }: { k: string }) => (
+    <div
+      className={`w-10 h-10 rounded-full flex items-center justify-center text-sm font-bold shrink-0 ${
+        k === SIN_VENDOR ? "bg-amber-50 text-amber-700" : "bg-secondary text-primary"
+      }`}
+    >
+      {k === SIN_VENDOR ? "?" : iniciales(vendorNombre(k))}
+    </div>
+  );
+
   return (
-    <Modal title={`📦 ${t("Suggested Purchase")}`} onClose={onClose}>
-      <div className="text-[11px] text-muted-foreground mb-2 -mt-1">{t("Based on minimums + 30-day sales")}</div>
-      {sugerencias.length === 0 ? (
-        <Empty text={`${t("No products need reordering")} 🎉`} />
+    <Modal title={grupoAbierto ? vendorNombre(grupoAbierto.k) : `📦 ${t("Reorder")}`} onClose={onClose}>
+      {!grupoAbierto ? (
+        <>
+          <div className="text-[11px] text-muted-foreground mb-3 -mt-2">{t("Sales + missing stock, minus what you have on hand")}</div>
+          <div className="text-[11px] font-bold text-muted-foreground mb-1.5">{t("Average based on")}</div>
+          <SegPills opciones={REORDER_PERIODOS} valor={meses} onChange={setMeses} />
+          <div className="text-[11px] font-bold text-muted-foreground mb-1.5">{t("Order enough for")}</div>
+          <SegPills opciones={REORDER_CUBRIR} valor={cubrir} onChange={setCubrir} />
+          {lineas.length === 0 ? (
+            <Empty text={`${t("No products need reordering")} 🎉`} />
+          ) : (
+            <div className="border border-border rounded-3xl overflow-hidden">
+              {[...grupos.conVendor, ...(grupos.sinVendor ? [grupos.sinVendor] : [])].map((g) => (
+                <button
+                  key={g.k}
+                  onClick={() => setAbierto(g.k)}
+                  className="w-full flex items-center gap-3 px-4 py-3 border-b border-border last:border-b-0 bg-card text-left active:bg-muted"
+                >
+                  <Avatar k={g.k} />
+                  <div className="flex-1 min-w-0">
+                    <div className="text-sm font-bold text-card-foreground break-words leading-tight">{vendorNombre(g.k)}</div>
+                    <div className="text-[11px] text-muted-foreground">
+                      {g.k === SIN_VENDOR
+                        ? `${g.lineas.length} ${t(g.lineas.length === 1 ? "product needs a vendor" : "products need a vendor")}`
+                        : `${g.lineas.length} ${t(g.lineas.length === 1 ? "product" : "products")} · ${g.unidades} ${t("units")}`}
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    {g.k === SIN_VENDOR ? (
+                      <div className="text-sm font-bold text-destructive">{t("Assign")} ›</div>
+                    ) : (
+                      <div className="text-sm font-bold text-card-foreground tabular-nums">{fmt0(g.monto)} ›</div>
+                    )}
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+          <p className="text-[11px] text-muted-foreground mt-3">
+            {t("Order = monthly average × months to cover (at least the product's minimum) − available stock. Amounts at last cost.")}
+          </p>
+        </>
       ) : (
         <>
-          <div className="border border-border rounded-2xl overflow-hidden mb-3">
-            <table className="w-full border-collapse">
-              <thead>
-                <tr className="text-[9px] font-extrabold uppercase tracking-wider text-muted-foreground">
-                  <th className="pt-2.5 pb-2 pl-3 border-b-2 border-foreground" />
-                  <th className="pt-2.5 pb-2 px-2 text-left border-b-2 border-foreground">{t("Product")}</th>
-                  <th className="pt-2.5 pb-2 px-2 text-right border-b-2 border-foreground">{t("Stock")}</th>
-                  <th className="pt-2.5 pb-2 pl-2 pr-3 text-right border-b-2 border-foreground">{t("Buy")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {sugerencias.map((s, i) => (
-                  <tr key={s.p.id} className={i % 2 === 1 ? "bg-secondary/40" : ""}>
-                    <td className="py-2 pl-3 pr-1 align-middle w-8">
-                      <button
-                        onClick={() => setSel((prev) => ({ ...prev, [s.p.id]: !prev[s.p.id] }))}
-                        className={`w-5 h-5 rounded-md border-2 flex items-center justify-center text-[11px] font-extrabold transition-colors ${
-                          sel[s.p.id] ? "bg-primary border-primary text-primary-foreground" : "border-muted-foreground/40 text-transparent"
-                        }`}
-                      >
-                        ✓
-                      </button>
-                    </td>
-                    <td className="py-2 px-2 align-middle">
-                      <div className="text-xs font-semibold text-card-foreground uppercase break-words leading-tight">{s.p.nom}</div>
-                      <div className="text-[9px] text-muted-foreground mt-0.5">
-                        {s.p.sku && <span className="font-mono">{s.p.sku} · </span>}
-                        {t("sells")} {Math.round(s.demanda)}{t("/mo")}
-                      </div>
-                    </td>
-                    <td className={`py-2 px-2 text-right align-middle text-[10px] tabular-nums whitespace-nowrap ${s.stock <= s.minEff ? "text-red-600 font-bold" : "text-muted-foreground"}`}>
-                      {s.stock} / {t("min")} {s.minEff}
-                    </td>
-                    <td className="py-2 pl-2 pr-3 text-right align-middle text-xs font-extrabold tabular-nums text-card-foreground">{s.sugerido}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div className="flex items-center justify-between mb-3 -mt-2">
+            <button
+              onClick={() => setAbierto(null)}
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-card border border-border text-[13px] font-medium text-primary"
+            >
+              ‹ {t("All vendors")}
+            </button>
+            <span className="text-[11px] text-muted-foreground">
+              {REORDER_PERIODOS.find((x) => x.m === meses)?.label} · {t("cover")} {REORDER_CUBRIR.find((x) => x.m === cubrir)?.label}
+            </span>
           </div>
-          <button
-            onClick={compartir}
-            disabled={!seleccionados.length}
-            className={`w-full px-4 py-2.5 rounded-full font-bold text-sm ${GLASS_BTN_PRIMARY} disabled:opacity-50`}
-          >
-            {t("Share order")} · {seleccionados.length} {t("items")}
-          </button>
+          {vendorAbierto && (vendorAbierto.contacto || vendorAbierto.telefono) && (
+            <div className="text-xs text-muted-foreground mb-2">{[vendorAbierto.contacto, vendorAbierto.telefono].filter(Boolean).join(" · ")}</div>
+          )}
+          <div className="border border-border rounded-3xl overflow-hidden mb-3">
+            {grupoAbierto.lineas.map((l, i) => {
+              const q = qtyDe(l);
+              const otros = l.vendorIds.filter((id) => id !== vendorDe(l));
+              return (
+                <div key={l.p.id} className={`px-3.5 py-2.5 ${i > 0 ? "border-t border-border" : ""} ${q === 0 ? "opacity-50" : ""}`}>
+                  <div className="flex items-start gap-2.5">
+                    <div className="flex-1 min-w-0">
+                      <div className="text-xs font-bold text-card-foreground uppercase break-words leading-tight">{l.p.nom}</div>
+                      <div className="text-[10.5px] text-muted-foreground mt-0.5 leading-snug">
+                        {l.p.sku && <span className="font-mono">{l.p.sku} · </span>}
+                        {t("sold")} {l.vendido}
+                        {l.faltante > 0 && <span className="text-amber-700"> + {t("missing")} {l.faltante}</span>} → {Math.round(l.porMes * 10) / 10}
+                        {t("/mo")} · {t("available")} {l.disponible}
+                      </div>
+                    </div>
+                    <div className="flex items-center border border-border rounded-lg overflow-hidden shrink-0">
+                      <button onClick={() => setQtys((p) => ({ ...p, [l.p.id]: Math.max(0, q - 1) }))} className="w-8 h-8 text-primary font-bold">
+                        −
+                      </button>
+                      <input
+                        value={q}
+                        inputMode="numeric"
+                        onChange={(e) => setQtys((p) => ({ ...p, [l.p.id]: Math.max(0, parseInt(e.target.value.replace(/\D/g, "")) || 0) }))}
+                        className="w-11 h-8 text-center text-base font-bold tabular-nums bg-transparent border-x border-border outline-none"
+                      />
+                      <button onClick={() => setQtys((p) => ({ ...p, [l.p.id]: q + 1 }))} className="w-8 h-8 text-primary font-bold">
+                        +
+                      </button>
+                    </div>
+                  </div>
+                  {grupoAbierto.k === SIN_VENDOR && !readOnly && (
+                    <select
+                      value=""
+                      onChange={(e) => e.target.value && asignar(l.p.id, e.target.value)}
+                      className="mt-2 w-full px-2.5 py-1.5 rounded-lg border border-input bg-card text-base text-card-foreground"
+                    >
+                      <option value="">{t("Assign vendor…")}</option>
+                      {vendors.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.nombre}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  {grupoAbierto.k !== SIN_VENDOR && otros.length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {otros.map((id) => (
+                        <button
+                          key={id}
+                          onClick={() => setMovido((p) => ({ ...p, [l.p.id]: id }))}
+                          className="text-[10.5px] font-semibold px-2 py-0.5 rounded-full bg-muted text-muted-foreground"
+                        >
+                          ⇄ {t("Move to")} {vendorNombre(id)}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          {grupoAbierto.k !== SIN_VENDOR && (
+            <>
+              <div className="flex justify-between items-center text-sm font-bold px-1 mb-3">
+                <span>
+                  {grupoAbierto.lineas.filter((l) => qtyDe(l) > 0).length} {t("items")} · {grupoAbierto.unidades} {t("units")}
+                </span>
+                <span className="tabular-nums">{fmt(grupoAbierto.monto)}</span>
+              </div>
+              <button
+                onClick={compartir}
+                disabled={!grupoAbierto.unidades}
+                className={`w-full px-4 py-2.5 rounded-full font-bold text-sm ${GLASS_BTN_PRIMARY} disabled:opacity-50`}
+              >
+                {t("Share order with")} {vendorNombre(grupoAbierto.k)}
+              </button>
+            </>
+          )}
+          {grupoAbierto.k === SIN_VENDOR && (
+            <p className="text-[11px] text-muted-foreground">{t("Pick a vendor for each product: it's saved, and the product moves to that vendor's order.")}</p>
+          )}
         </>
       )}
     </Modal>
@@ -8692,6 +9032,7 @@ const Inventario = () => {
               </div>
             </Field>
           )}
+          {editId && <ProductoVendorsField prodId={editId} />}
           <Row2>
             <Field label="Price ($)">
               <MoneyInput
@@ -9196,6 +9537,105 @@ const CotizacionModal = ({ onClose }: { onClose: () => void }) => {
 // ------------------------------
 // Ordenes
 // ------------------------------
+// Al terminar un pick con productos que no salieron completos (2026-12-22):
+// ofrece crear un back order con lo que falto. Es una orden NUEVA para el
+// mismo cliente, retenida en Back Orders y sin dia de entrega (fecha = hoy
+// como relleno, igual que New Order con "Back order — no date yet"); el dia
+// real se elige al soltarla con Release.
+interface FaltaPick {
+  linea: LineaOrden;
+  falta: number;
+}
+
+const BackOrderPromptModal = ({
+  orden,
+  cliNombre,
+  items,
+  onClose,
+}: {
+  orden: Orden;
+  cliNombre: string;
+  items: FaltaPick[];
+  onClose: () => void;
+}) => {
+  const { addOrden } = useData();
+  const [sel, setSel] = useState<Record<string, boolean>>(() => Object.fromEntries(items.map((it) => [it.linea.prodId, true])));
+  const [qty, setQty] = useState<Record<string, number>>(() => Object.fromEntries(items.map((it) => [it.linea.prodId, it.falta])));
+  const [saving, setSaving] = useState(false);
+  const elegidos = items.filter((it) => sel[it.linea.prodId] && (qty[it.linea.prodId] || 0) > 0);
+
+  const crear = async () => {
+    if (!elegidos.length || saving) return;
+    setSaving(true);
+    try {
+      const lineas: LineaOrden[] = elegidos.map(({ linea }) => {
+        const q = qty[linea.prodId];
+        return { ...linea, qty: q, qtyEnviada: q, picked: false };
+      });
+      const total = lineas.reduce((a, l) => a + l.qty * (l.precioFinal ?? l.precio), 0);
+      await addOrden({
+        cli: orden.cli,
+        fecha: today(),
+        estado: "Pending",
+        total: +total.toFixed(2),
+        lineas,
+        back_order: lineas.map((l) => ({ prodId: l.prodId, prodNom: l.prodNom, sku: l.sku, qty: l.qty })),
+      });
+      onClose();
+    } catch (err) {
+      alert("Could not create the back order: " + (err instanceof Error ? err.message : String(err)));
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Modal title={`${items.length} item${items.length === 1 ? "" : "s"} couldn't ship`} onClose={onClose}>
+      <p className="text-xs text-muted-foreground -mt-2 mb-3">
+        Create a back order for {cliNombre}? It waits in Back Orders until the stock arrives. Order #{orden.num} is already invoiced with what shipped.
+      </p>
+      <div className="border border-border rounded-3xl overflow-hidden mb-3">
+        {items.map(({ linea, falta }) => {
+          const on = !!sel[linea.prodId];
+          const q = qty[linea.prodId] || 0;
+          const enviado = linea.qty - falta;
+          return (
+            <div key={linea.prodId} className="flex items-center gap-2.5 px-3 py-2.5 border-b border-border last:border-b-0">
+              <button
+                onClick={() => setSel((p) => ({ ...p, [linea.prodId]: !on }))}
+                aria-label={on ? "Leave out" : "Include"}
+                className={`w-6 h-6 shrink-0 rounded-md border-2 flex items-center justify-center text-[12px] font-extrabold ${
+                  on ? "bg-primary border-primary text-primary-foreground" : "border-muted-foreground/40 text-transparent"
+                }`}
+              >
+                ✓
+              </button>
+              <div className={`flex-1 min-w-0 ${on ? "" : "opacity-50"}`}>
+                <div className="text-xs font-bold text-card-foreground uppercase break-words leading-tight">{linea.prodNom}</div>
+                <div className="text-[10.5px] text-muted-foreground">{enviado > 0 ? `Shipped ${enviado} of ${linea.qty}` : `Missing ${falta} of ${linea.qty}`}</div>
+              </div>
+              <div className={`flex items-center border border-border rounded-lg overflow-hidden shrink-0 ${on ? "" : "opacity-40 pointer-events-none"}`}>
+                <button onClick={() => setQty((p) => ({ ...p, [linea.prodId]: Math.max(1, q - 1) }))} className="w-8 h-8 text-primary font-bold">
+                  −
+                </button>
+                <span className="w-9 text-center text-sm font-bold tabular-nums border-x border-border leading-8">{q}</span>
+                <button onClick={() => setQty((p) => ({ ...p, [linea.prodId]: q + 1 }))} className="w-8 h-8 text-primary font-bold">
+                  +
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <button onClick={crear} disabled={!elegidos.length || saving} className={`w-full px-4 py-2.5 rounded-full font-bold text-sm mb-2 ${GLASS_BTN_PRIMARY} disabled:opacity-50`}>
+        {saving ? "..." : `Create back order · ${elegidos.length} item${elegidos.length === 1 ? "" : "s"}`}
+      </button>
+      <button onClick={onClose} className={`w-full px-4 py-2.5 rounded-full font-bold text-sm ${GLASS_BTN}`}>
+        No thanks
+      </button>
+    </Modal>
+  );
+};
+
 const Ordenes = () => {
   const {
     ordenes,
@@ -9234,6 +9674,8 @@ const Ordenes = () => {
   const [showNuevaCotizacion, setShowNuevaCotizacion] = useState(false);
   const [pickerSearch, setPickerSearch] = useState("");
   const [picking, setPicking] = useState<Orden | null>(null);
+  // Back order a ofrecer despues de completar un pick con faltantes
+  const [boPrompt, setBoPrompt] = useState<{ orden: Orden; cliNombre: string; items: FaltaPick[] } | null>(null);
   const [completing, setCompleting] = useState(false);
   const [pickAlmacen, setPickAlmacen] = useState<string>("todos");
   const [pickItems, setPickItems] = useState<(LineaOrden & { picked: boolean })[]>(
@@ -9367,9 +9809,13 @@ const Ordenes = () => {
 
       // Venta perdida: una fila por cada linea que quedo en 0 (missing, sin
       // stock para enviarla) -- para el reporte mensual de "cuanto he perdido".
-      const faltantesLineas = pickItems
-        .filter((it) => (it.qtyEnviada ?? it.qty) === 0)
-        .map((it) => {
+      // Desde 2026-12-22 tambien cuentan las entregas parciales (pidieron 6,
+      // salieron 2 → faltaron 4): qty es lo que FALTO, no lo pedido.
+      const faltas: FaltaPick[] = pickItems
+        .map(({ picked: _p, ...it }) => ({ linea: it as LineaOrden, falta: it.qty - (it.qtyEnviada ?? it.qty) }))
+        .filter((x) => x.falta > 0);
+      const faltantesLineas = faltas
+        .map(({ linea: it, falta }) => {
           const precio = it.precioFinal ?? it.precio;
           return {
             fecha: today(),
@@ -9380,9 +9826,9 @@ const Ordenes = () => {
             prod_nom: it.prodNom,
             sku: it.sku,
             almacen: it.almacen || almacenPrincipal(almacenes),
-            qty: it.qty,
+            qty: falta,
             precio,
-            monto: +(it.qty * precio).toFixed(2),
+            monto: +(falta * precio).toFixed(2),
           };
         });
       if (faltantesLineas.length) await addFaltantesBulk(faltantesLineas);
@@ -9424,6 +9870,7 @@ const Ordenes = () => {
       }
 
       try { localStorage.removeItem(`ph_lastpick_${picking.id}`); } catch { /* ignore */ }
+      if (faltas.length) setBoPrompt({ orden: picking, cliNombre: cInfo?.nom || picking.cli, items: faltas });
       setPicking(null);
     } catch (err) {
       alert(
@@ -10625,6 +11072,7 @@ const Ordenes = () => {
       )}
       </>
       )}
+      {boPrompt && <BackOrderPromptModal {...boPrompt} onClose={() => setBoPrompt(null)} />}
     </div>
   );
 };
@@ -10964,8 +11412,387 @@ const Mejoras = () => {
 // ------------------------------
 // Compras (Ingresado de Inventario)
 // ------------------------------
+// ══════════════════════════════════════════════════════════════════
+// Vendors (2026-12-22): sub-tab de Purchases. Lista con lo que hay que
+// pedirle a cada uno (mismo calculo que Reorder con 3 meses / 1 mes), ficha
+// con datos de contacto, sus productos (★ principal o backup) y un picker
+// para agregarle productos — mismo patron bidireccional que Brands.
+// ══════════════════════════════════════════════════════════════════
+// Seccion "Vendors" del edit de producto: agregar/quitar vendors y elegir el
+// principal al instante (no espera al Save del form), como Categories.
+const ProductoVendorsField = ({ prodId }: { prodId: string }) => {
+  const { vendors, productoVendors, setProductoVendor, setVendorPrincipal, readOnly } = useData();
+  const suyos = productoVendors
+    .filter((pv) => pv.producto_id === prodId)
+    .sort((a, b) => Number(b.principal) - Number(a.principal));
+  const libres = vendors.filter((v) => !suyos.some((pv) => pv.vendor_id === v.id));
+  const run = async (fn: () => Promise<void>) => {
+    try {
+      await fn();
+    } catch (err) {
+      alert("Error: " + (err instanceof Error ? err.message : String(err)));
+    }
+  };
+  return (
+    <Field label="Vendors">
+      {suyos.length > 0 && (
+        <div className="border border-border rounded-2xl overflow-hidden mb-2">
+          {suyos.map((pv) => {
+            const v = vendors.find((x) => x.id === pv.vendor_id);
+            return (
+              <div key={pv.vendor_id} className="flex items-center gap-2.5 px-3 py-2 border-b border-border last:border-b-0">
+                <div className="w-8 h-8 rounded-full bg-secondary text-primary flex items-center justify-center text-xs font-bold shrink-0">{iniciales(v?.nombre || "?")}</div>
+                <div className="flex-1 min-w-0">
+                  <div className="text-sm font-semibold text-card-foreground break-words leading-tight">{v?.nombre || "?"}</div>
+                  {pv.ultimo_costo != null && (
+                    <div className="text-[10px] text-muted-foreground">
+                      last cost {fmt(Number(pv.ultimo_costo))}
+                      {pv.ultima_compra ? ` · ${fdate(pv.ultima_compra)}` : ""}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={readOnly || pv.principal}
+                  onClick={() => run(() => setVendorPrincipal(prodId, pv.vendor_id))}
+                  className={`text-[11px] font-bold px-2.5 py-1 rounded-full shrink-0 ${pv.principal ? "bg-[#f3ead9] text-[#80602f]" : "bg-muted text-muted-foreground"}`}
+                >
+                  {pv.principal ? "★ Main" : "☆ Make main"}
+                </button>
+                {!readOnly && (
+                  <button type="button" aria-label="Remove vendor" onClick={() => run(() => setProductoVendor(prodId, pv.vendor_id, false))} className="w-7 h-7 rounded-full text-muted-foreground text-sm shrink-0">
+                    ✕
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {!readOnly && (
+        <select
+          value=""
+          onChange={(e) => e.target.value && run(() => setProductoVendor(prodId, e.target.value, true))}
+          className="w-full px-3 py-2.5 rounded-xl border border-dashed border-primary/60 bg-card text-primary font-semibold text-base outline-none"
+        >
+          <option value="">{vendors.length ? "＋ Add vendor…" : "Create vendors first in Purchases › Vendors"}</option>
+          {libres.map((v) => (
+            <option key={v.id} value={v.id}>{v.nombre}</option>
+          ))}
+        </select>
+      )}
+    </Field>
+  );
+};
+
+const VendorsPanel = () => {
+  const { vendors, productoVendors, productos, facturas, faltantes, almacenes, readOnly } = useData();
+  const [abierto, setAbierto] = useState<Vendor | "nuevo" | null>(null);
+  const [reorderDe, setReorderDe] = useState<string | null>(null);
+
+  const porVendor = useMemo(() => {
+    const lineas = calcReorderVendors(productos, facturas, faltantes, almacenes, productoVendors, 3, 1);
+    const monto: Record<string, number> = {};
+    for (const l of lineas) if (l.vendorId) monto[l.vendorId] = (monto[l.vendorId] || 0) + l.sugerido * l.costo;
+    const cuenta: Record<string, number> = {};
+    for (const pv of productoVendors) cuenta[pv.vendor_id] = (cuenta[pv.vendor_id] || 0) + 1;
+    return { monto, cuenta };
+  }, [productos, facturas, faltantes, almacenes, productoVendors]);
+
+  return (
+    <div>
+      {!readOnly && <AddPillButton className={ADD_PILL_POS} aria-label="New vendor" onClick={() => setAbierto("nuevo")} />}
+      {vendors.length ? (
+        <div className="bg-card border border-border rounded-3xl overflow-hidden">
+          {vendors.map((v, i) => {
+            const n = porVendor.cuenta[v.id] || 0;
+            const m = porVendor.monto[v.id] || 0;
+            return (
+              <button
+                key={v.id}
+                onClick={() => setAbierto(v)}
+                className={`w-full flex items-center gap-3 px-4 py-3 text-left active:bg-muted ${i > 0 ? "border-t border-border" : ""}`}
+              >
+                <div className="w-10 h-10 rounded-full bg-secondary text-primary flex items-center justify-center text-sm font-bold shrink-0">{iniciales(v.nombre)}</div>
+                <div className="flex-1 min-w-0">
+                  <div className="text-sm font-bold text-card-foreground break-words leading-tight">{v.nombre}</div>
+                  <div className="text-[11px] text-muted-foreground break-words">
+                    {n} product{n === 1 ? "" : "s"}
+                    {v.contacto || v.telefono ? ` · ${v.contacto || v.telefono}` : ""}
+                  </div>
+                </div>
+                <div className="text-right shrink-0">
+                  <div className={`text-sm font-bold tabular-nums ${m > 0 ? "text-primary" : "text-muted-foreground"}`}>{m > 0 ? fmt0(m) : "—"}</div>
+                  <div className="text-[10px] text-muted-foreground">{m > 0 ? "to reorder" : "all stocked"}</div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="bg-card rounded-3xl p-3.5 border border-border">
+          <Empty text="No vendors yet. Tap + to add the first one." />
+        </div>
+      )}
+      <p className="text-[11px] text-muted-foreground mt-2 px-1">
+        "To reorder" uses the last 3 months of sales + missing stock to cover 1 month. Change it in Reports › Reorder.
+      </p>
+      {abierto && (
+        <VendorDetalleModal
+          vendor={abierto === "nuevo" ? null : abierto}
+          onClose={() => setAbierto(null)}
+          onReorder={(id) => { setAbierto(null); setReorderDe(id); }}
+        />
+      )}
+      {reorderDe && <ReorderModal vendorInicial={reorderDe} onClose={() => setReorderDe(null)} />}
+    </div>
+  );
+};
+
+const VendorDetalleModal = ({ vendor, onClose, onReorder }: { vendor: Vendor | null; onClose: () => void; onReorder: (id: string) => void }) => {
+  const { vendors, addVendor, updateVendor, deleteVendor, productos, productoVendors, setProductoVendor, setVendorPrincipal, almacenes, readOnly } = useData();
+  // Tras crear uno nuevo, la modal sigue abierta sobre ese vendor para agregarle productos
+  const [id, setId] = useState<string | null>(vendor?.id ?? null);
+  const actual = id ? vendors.find((v) => v.id === id) || vendor : null;
+  const [form, setForm] = useState({
+    nombre: vendor?.nombre || "",
+    contacto: vendor?.contacto || "",
+    telefono: vendor?.telefono || "",
+    email: vendor?.email || "",
+    notas: vendor?.notas || "",
+  });
+  const [saving, setSaving] = useState(false);
+  const [picker, setPicker] = useState(false);
+  const [buscar, setBuscar] = useState("");
+  const [soloSin, setSoloSin] = useState(true);
+
+  const cambiado =
+    !actual ||
+    form.nombre !== (actual.nombre || "") ||
+    form.contacto !== (actual.contacto || "") ||
+    form.telefono !== (actual.telefono || "") ||
+    form.email !== (actual.email || "") ||
+    form.notas !== (actual.notas || "");
+
+  const guardar = async () => {
+    if (!form.nombre.trim()) { alert("Enter the vendor name"); return; }
+    if (vendors.some((v) => v.id !== id && v.nombre.trim().toLowerCase() === form.nombre.trim().toLowerCase())) {
+      alert("There is already a vendor with that name");
+      return;
+    }
+    setSaving(true);
+    try {
+      const datos = {
+        nombre: form.nombre.trim(),
+        contacto: form.contacto.trim() || null,
+        telefono: form.telefono.trim() || null,
+        email: form.email.trim() || null,
+        notas: form.notas.trim() || null,
+      };
+      if (id) await updateVendor(id, datos);
+      else setId((await addVendor(datos)).id);
+    } catch (err) {
+      alert("Error: " + (err instanceof Error ? err.message : String(err)));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const borrar = async () => {
+    if (!id || !actual) return;
+    if (!confirm(`Delete vendor "${actual.nombre}"? Its products stay, they just lose this vendor. Past purchases keep the name.`)) return;
+    try {
+      await deleteVendor(id);
+      onClose();
+    } catch (err) {
+      alert("Error: " + (err instanceof Error ? err.message : String(err)));
+    }
+  };
+
+  const susPv = useMemo(() => (id ? productoVendors.filter((pv) => pv.vendor_id === id) : []), [productoVendors, id]);
+  const susProductos = useMemo(
+    () =>
+      susPv
+        .map((pv) => ({ pv, p: productos.find((p) => p.id === pv.producto_id) }))
+        .filter((x): x is { pv: ProductoVendor; p: Producto } => !!x.p)
+        .sort((a, b) => Number(b.pv.principal) - Number(a.pv.principal) || a.p.nom.localeCompare(b.p.nom, "en")),
+    [susPv, productos]
+  );
+
+  const conVendor = useMemo(() => new Set(productoVendors.map((pv) => pv.producto_id)), [productoVendors]);
+  const delVendor = useMemo(() => new Set(susPv.map((pv) => pv.producto_id)), [susPv]);
+  const candidatosTodos = useMemo(() => {
+    // Solo almacenes que llevan stock: a uno de consignacion no se le compra
+    const base = productos.filter(
+      (p) => almacenInfo(almacenes, p.almacen || almacenPrincipal(almacenes)).lleva_stock && (!soloSin || !conVendor.has(p.id) || delVendor.has(p.id))
+    );
+    return buscar.trim()
+      ? flexibleSearch(base, buscar, (p) => [p.nom, p.sku, p.barcode, p.fabricante].filter(Boolean).join(" "), (p) => p.nom)
+      : [...base].sort((a, b) => Number(delVendor.has(b.id)) - Number(delVendor.has(a.id)) || a.nom.localeCompare(b.nom, "en"));
+  }, [productos, almacenes, soloSin, conVendor, delVendor, buscar]);
+  const { visible: candidatos, hasMore, remaining, loadMore } = usePagedList(candidatosTodos, [buscar, soloSin, id]);
+
+  const toggle = async (prodId: string, tiene: boolean) => {
+    if (!id || readOnly) return;
+    try {
+      await setProductoVendor(prodId, id, !tiene);
+    } catch (err) {
+      alert("Error: " + (err instanceof Error ? err.message : String(err)));
+    }
+  };
+
+  const hacerPrincipal = async (prodId: string) => {
+    if (!id || readOnly) return;
+    try {
+      await setVendorPrincipal(prodId, id);
+    } catch (err) {
+      alert("Error: " + (err instanceof Error ? err.message : String(err)));
+    }
+  };
+
+  const inputCls = "w-full px-3 py-2.5 rounded-xl border border-input bg-card text-card-foreground text-base outline-none focus:ring-2 focus:ring-ring";
+
+  if (picker && id) {
+    return (
+      <Modal title={`Add products · ${actual?.nombre || ""}`} onClose={onClose}>
+        <button
+          onClick={() => setPicker(false)}
+          className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-card border border-border text-[13px] font-medium text-primary mb-3"
+        >
+          ‹ {actual?.nombre}
+        </button>
+        <div className="inline-flex bg-muted rounded-full p-1 shadow-sm gap-0.5 mb-2">
+          {[
+            { v: true, label: "No vendor yet" },
+            { v: false, label: "All products" },
+          ].map((o) => (
+            <button
+              key={o.label}
+              onClick={() => setSoloSin(o.v)}
+              className={`px-3 py-1.5 rounded-full text-xs font-bold transition-all ${soloSin === o.v ? "bg-primary text-primary-foreground shadow-sm" : "text-muted-foreground"}`}
+            >
+              {o.label}
+            </button>
+          ))}
+        </div>
+        <input value={buscar} onChange={(e) => setBuscar(e.target.value)} placeholder="Search product by name, SKU or brand…" autoComplete="off" className={`${inputCls} mb-2`} />
+        <div className="border border-border rounded-3xl overflow-hidden">
+          {candidatos.map((p) => {
+            const tiene = delVendor.has(p.id);
+            const otros = productoVendors.filter((pv) => pv.producto_id === p.id && pv.vendor_id !== id);
+            return (
+              <button key={p.id} onClick={() => toggle(p.id, tiene)} className="w-full flex items-center gap-2.5 px-3 py-2.5 border-b border-border last:border-b-0 bg-card text-left">
+                <span
+                  className={`w-5 h-5 shrink-0 rounded-md border flex items-center justify-center text-[11px] font-bold ${
+                    tiene ? "bg-primary border-primary text-primary-foreground" : "border-border bg-background text-transparent"
+                  }`}
+                >
+                  ✓
+                </span>
+                <div className="flex-1 min-w-0">
+                  <div className="text-xs font-semibold text-card-foreground uppercase break-words leading-tight">{p.nom}</div>
+                  <div className="text-[10px] text-muted-foreground">
+                    {p.sku && <span className="font-mono">{p.sku}</span>}
+                    {otros.length > 0 && ` · also ${otros.map((pv) => vendors.find((v) => v.id === pv.vendor_id)?.nombre).filter(Boolean).join(", ")}`}
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+          {candidatos.length === 0 && <div className="px-3 py-3 text-xs text-muted-foreground">{soloSin ? "Every product already has a vendor" : "No products found"}</div>}
+        </div>
+        <LoadMoreButton hasMore={hasMore} remaining={remaining} onClick={loadMore} />
+        <p className="text-[11px] text-muted-foreground mt-2">Tap to add or remove. A product can have several vendors; the first one it gets is its main vendor.</p>
+      </Modal>
+    );
+  }
+
+  return (
+    <Modal title={actual ? actual.nombre : "New vendor"} onClose={onClose}>
+      <Field label="Name">
+        <input value={form.nombre} onChange={(e) => setForm({ ...form, nombre: e.target.value })} placeholder="e.g. Laboratorios Collado" disabled={readOnly} className={inputCls} />
+      </Field>
+      <Row2>
+        <Field label="Contact">
+          <input value={form.contacto} onChange={(e) => setForm({ ...form, contacto: e.target.value })} placeholder="Person" disabled={readOnly} className={inputCls} />
+        </Field>
+        <Field label="Phone / WhatsApp">
+          <input value={form.telefono} onChange={(e) => setForm({ ...form, telefono: e.target.value })} inputMode="tel" disabled={readOnly} className={inputCls} />
+        </Field>
+      </Row2>
+      <Field label="Email">
+        <input value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} inputMode="email" autoCapitalize="none" disabled={readOnly} className={inputCls} />
+      </Field>
+      <Field label="Notes">
+        <input value={form.notas} onChange={(e) => setForm({ ...form, notas: e.target.value })} placeholder="Delivery day, order minimum, payment terms…" disabled={readOnly} className={inputCls} />
+      </Field>
+      {!readOnly && cambiado && (
+        <button onClick={guardar} disabled={saving} className={`w-full px-4 py-2.5 rounded-full font-bold text-sm mb-4 ${GLASS_BTN_PRIMARY} disabled:opacity-50`}>
+          {saving ? "..." : id ? "Save changes" : "Create vendor"}
+        </button>
+      )}
+
+      {id && (
+        <>
+          <div className="flex items-center justify-between mt-1 mb-1.5">
+            <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Products ({susProductos.length})</div>
+            {!readOnly && (
+              <button onClick={() => { setBuscar(""); setPicker(true); }} className="text-xs font-bold text-primary">
+                + Products
+              </button>
+            )}
+          </div>
+          {susProductos.length ? (
+            <div className="border border-border rounded-3xl overflow-hidden mb-3">
+              {susProductos.map(({ pv, p }) => (
+                <div key={p.id} className="flex items-center gap-2.5 px-3 py-2.5 border-b border-border last:border-b-0">
+                  <div className="flex-1 min-w-0">
+                    <div className="text-xs font-semibold text-card-foreground uppercase break-words leading-tight">{p.nom}</div>
+                    <div className="text-[10px] text-muted-foreground">
+                      {p.sku && <span className="font-mono">{p.sku} · </span>}
+                      {pv.ultimo_costo != null ? `last ${fmt(Number(pv.ultimo_costo))}${pv.ultima_compra ? ` · ${fdate(pv.ultima_compra)}` : ""}` : "no purchases yet"}
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => !pv.principal && hacerPrincipal(p.id)}
+                    className={`text-[11px] font-bold px-2.5 py-1 rounded-full shrink-0 ${pv.principal ? "bg-[#f3ead9] text-[#80602f]" : "bg-muted text-muted-foreground"}`}
+                  >
+                    {pv.principal ? "★ Main" : "Backup"}
+                  </button>
+                  {!readOnly && (
+                    <button onClick={() => toggle(p.id, true)} aria-label="Remove" className="w-7 h-7 rounded-full text-muted-foreground text-sm shrink-0">
+                      ✕
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="border border-dashed border-border rounded-3xl px-4 py-4 text-xs text-muted-foreground mb-3 text-center">
+              No products yet. Tap "+ Products", or they get added when you record a purchase from this vendor.
+            </div>
+          )}
+          <p className="text-[11px] text-muted-foreground mb-3 -mt-1">
+            ★ Main: the product goes in this vendor's suggested order. Tap "Backup" to make this vendor the main one.
+          </p>
+          <button onClick={() => onReorder(id)} className={`w-full px-4 py-2.5 rounded-full font-bold text-sm mb-2 ${GLASS_BTN_PRIMARY}`}>
+            Build order for {actual?.nombre}
+          </button>
+          {!readOnly && (
+            <button onClick={borrar} className="w-full text-xs font-bold text-destructive underline mt-1">
+              Delete vendor
+            </button>
+          )}
+        </>
+      )}
+    </Modal>
+  );
+};
+
 const Compras = () => {
-  const { compras, productos, addCompra, deleteCompra, almacenes, readOnly } = useData();
+  const { compras, productos, addCompra, deleteCompra, almacenes, readOnly, vendors, addVendor } = useData();
+  const [vista, setVista] = useState<"compras" | "vendors">("compras");
+  const [vendorSel, setVendorSel] = useState("");
   const [show, setShow] = useState(false);
   const [detalle, setDetalle] = useState<Compra | null>(null);
   const [saving, setSaving] = useState(false);
@@ -10990,6 +11817,7 @@ const Compras = () => {
 
   const reset = () => {
     setProveedor("");
+    setVendorSel("");
     setNumFacturaProveedor("");
     setFecha(today());
     setNota("");
@@ -11054,13 +11882,17 @@ const Compras = () => {
 
   const handleSave = async () => {
     if (saving) return;
-    if (!proveedor.trim()) { alert("Enter the supplier name"); return; }
+    if (!vendorSel || (vendorSel === "__new__" && !proveedor.trim())) { alert("Choose the vendor"); return; }
     if (!fecha) { alert("Select a date"); return; }
     if (!lineas.length) { alert("Add at least one product"); return; }
     setSaving(true);
     try {
+      // Vendor nuevo escrito aca mismo: se crea antes de guardar la compra
+      const vendor = vendorSel === "__new__" ? await addVendor({ nombre: proveedor.trim() }) : vendors.find((v) => v.id === vendorSel);
+      if (!vendor) throw new Error("Vendor not found");
       await addCompra({
-        proveedor: proveedor.trim(),
+        proveedor: vendor.nombre,
+        vendor_id: vendor.id,
         num_factura_proveedor: numFacturaProveedor.trim() || undefined,
         fecha,
         total: +total.toFixed(2),
@@ -11088,8 +11920,35 @@ const Compras = () => {
     }
   };
 
+  const tabs = (
+    <div className="flex bg-muted rounded-full p-1 gap-0.5 mb-3">
+      {([
+        { id: "compras", label: "Purchases" },
+        { id: "vendors", label: `Vendors (${vendors.length})` },
+      ] as const).map((x) => (
+        <button
+          key={x.id}
+          onClick={() => setVista(x.id)}
+          className={`flex-1 py-2 rounded-full text-sm font-bold transition-all ${vista === x.id ? "bg-card text-card-foreground shadow-sm" : "text-muted-foreground"}`}
+        >
+          {x.label}
+        </button>
+      ))}
+    </div>
+  );
+
+  if (vista === "vendors") {
+    return (
+      <div>
+        {tabs}
+        <VendorsPanel />
+      </div>
+    );
+  }
+
   return (
     <div>
+      {tabs}
       <div className="bg-card rounded-3xl p-3.5 border border-border mb-3">
         <p className="text-xs text-muted-foreground">
           Record each supplier purchase invoice here: it adds the quantity to inventory and updates the product's cost, feeding the P&L report's cost of goods sold.
@@ -11127,8 +11986,17 @@ const Compras = () => {
       {show && (
         <Modal title="New Purchase" onClose={() => setShow(false)}>
           <Row2>
-            <Field label="Supplier">
-              <input value={proveedor} onChange={(e) => setProveedor(e.target.value)} placeholder="Supplier name" className="w-full px-3 py-2.5 rounded-xl border border-input bg-card text-card-foreground text-base outline-none focus:ring-2 focus:ring-ring" />
+            <Field label="Vendor">
+              <select value={vendorSel} onChange={(e) => setVendorSel(e.target.value)} className="w-full px-3 py-2.5 rounded-xl border border-input bg-card text-card-foreground text-base outline-none focus:ring-2 focus:ring-ring">
+                <option value="">Choose…</option>
+                {vendors.map((v) => (
+                  <option key={v.id} value={v.id}>{v.nombre}</option>
+                ))}
+                <option value="__new__">＋ New vendor…</option>
+              </select>
+              {vendorSel === "__new__" && (
+                <input value={proveedor} onChange={(e) => setProveedor(e.target.value)} placeholder="New vendor name" autoFocus className="mt-2 w-full px-3 py-2.5 rounded-xl border border-input bg-card text-card-foreground text-base outline-none focus:ring-2 focus:ring-ring" />
+              )}
             </Field>
             <Field label="Date">
               <input type="date" value={fecha} onChange={(e) => setFecha(e.target.value)} className="w-full px-3 py-2.5 rounded-xl border border-input bg-card text-card-foreground text-base outline-none focus:ring-2 focus:ring-ring" />
@@ -13499,7 +14367,7 @@ const SECCIONES_REPORTES: { titulo: string; items: ItemReporte[] }[] = [
     titulo: "Inventory",
     items: [
       { id: "missing", em: "📉", label: "Missing Stock", tipo: "modal" },
-      { id: "reorder", em: "🔄", label: "Smart Reorder", tipo: "modal" },
+      { id: "reorder", em: "🔄", label: "Reorder by Vendor", tipo: "modal" },
       { id: "count", em: "📋", label: "Count Sheet", tipo: "modal" },
       { id: "catalog", em: "📖", label: "Catalog", tipo: "modal" },
     ],
