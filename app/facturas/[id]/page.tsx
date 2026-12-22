@@ -479,6 +479,9 @@ export default function FacturaPage() {
           );
           // El remito pendiente ya no aplica: se regenera al completar de nuevo
           await supabase.from("remitos").delete().eq("orden_id", orden.id).eq("enviado", false);
+          // Los faltantes de ese pick tambien: al completarla otra vez se
+          // registran de nuevo, y si no se borran se cuentan dos veces.
+          await supabase.from("faltantes").delete().eq("orden_id", orden.id);
           reabierta = true;
         }
       }
@@ -566,13 +569,40 @@ export default function FacturaPage() {
     }
   };
 
+  // Borrar una factura que salio de un pick deshace la venta entera: lo
+  // enviado vuelve al stock y se borran su orden (Completed), sus faltantes y
+  // su remito pendiente — el inventario queda como antes de la orden. Una
+  // factura hecha a mano (sin orden) nunca desconto stock: solo se borra.
   const handleDelete = async () => {
     if (!factura) return;
-    if (!confirm(`Delete invoice #${factura.num}? This cannot be undone.`)) return;
+    const { data: orden } = factura.orden_id
+      ? await supabase.from("ordenes").select("*").eq("id", factura.orden_id).maybeSingle()
+      : { data: null };
+    const mensaje = orden
+      ? `Delete invoice #${factura.num}? Its products go back to inventory and order #${orden.num} is deleted too. This cannot be undone.`
+      : `Delete invoice #${factura.num}? This cannot be undone.`;
+    if (!confirm(mensaje)) return;
     setDeleting(true);
-    const { error } = await supabase.from("facturas").delete().eq("id", facturaId);
-    if (error) { alert("Error deleting invoice: " + error.message); setDeleting(false); return; }
-    router.push("/?tab=fact");
+    try {
+      if (orden) {
+        const lineas = (orden.lineas || []) as LineaOrdenRev[];
+        await ajustarInventario(lineas.map((l) => ({ prodId: l.prodId, deltaStock: l.qtyEnviada ?? l.qty })));
+        // Si la orden quedo en otro estado (no Completed), todavia retenia reservas
+        if (orden.estado !== "Completed" && orden.estado !== "Cancelled") {
+          await ajustarInventario(lineas.map((l) => ({ prodId: l.prodId, deltaReservado: -l.qty })));
+        }
+        await supabase.from("remitos").delete().eq("orden_id", orden.id).eq("enviado", false);
+        await supabase.from("faltantes").delete().eq("orden_id", orden.id);
+        const { error: oErr } = await supabase.from("ordenes").delete().eq("id", orden.id);
+        if (oErr) throw new Error(oErr.message);
+      }
+      const { error } = await supabase.from("facturas").delete().eq("id", facturaId);
+      if (error) throw new Error(error.message);
+      router.push("/?tab=fact");
+    } catch (err) {
+      alert("Error deleting invoice: " + (err instanceof Error ? err.message : String(err)));
+      setDeleting(false);
+    }
   };
 
   // "Paid" abre el mismo menu de pago con el saldo completo precargado, para
