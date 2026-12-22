@@ -11619,17 +11619,25 @@ const VendorDetalleModal = ({ vendor, onClose, onReorder }: { vendor: Vendor | n
     [susPv, productos]
   );
 
-  const conVendor = useMemo(() => new Set(productoVendors.map((pv) => pv.producto_id)), [productoVendors]);
   const delVendor = useMemo(() => new Set(susPv.map((pv) => pv.producto_id)), [susPv]);
+  // Foto de las asignaciones al abrir el picker / cambiar filtro o busqueda:
+  // el filtro y el orden de la lista salen de aca y no de las asignaciones en
+  // vivo, asi marcar un producto no lo mueve ni lo saca de la lista (antes
+  // saltaba arriba de todo y la pantalla volvia al inicio).
+  const [foto, setFoto] = useState(() => ({ con: new Set(productoVendors.map((pv) => pv.producto_id)), del: new Set(delVendor) }));
+  useEffect(() => {
+    setFoto({ con: new Set(productoVendors.map((pv) => pv.producto_id)), del: new Set(delVendor) });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [picker, buscar, soloSin, id]);
   const candidatosTodos = useMemo(() => {
     // Solo almacenes que llevan stock: a uno de consignacion no se le compra
     const base = productos.filter(
-      (p) => almacenInfo(almacenes, p.almacen || almacenPrincipal(almacenes)).lleva_stock && (!soloSin || !conVendor.has(p.id) || delVendor.has(p.id))
+      (p) => almacenInfo(almacenes, p.almacen || almacenPrincipal(almacenes)).lleva_stock && (!soloSin || !foto.con.has(p.id) || foto.del.has(p.id))
     );
     return buscar.trim()
       ? flexibleSearch(base, buscar, (p) => [p.nom, p.sku, p.barcode, p.fabricante].filter(Boolean).join(" "), (p) => p.nom)
-      : [...base].sort((a, b) => Number(delVendor.has(b.id)) - Number(delVendor.has(a.id)) || a.nom.localeCompare(b.nom, "en"));
-  }, [productos, almacenes, soloSin, conVendor, delVendor, buscar]);
+      : [...base].sort((a, b) => Number(foto.del.has(b.id)) - Number(foto.del.has(a.id)) || a.nom.localeCompare(b.nom, "en"));
+  }, [productos, almacenes, soloSin, foto, buscar]);
   const { visible: candidatos, hasMore, remaining, loadMore } = usePagedList(candidatosTodos, [buscar, soloSin, id]);
 
   const toggle = async (prodId: string, tiene: boolean) => {
