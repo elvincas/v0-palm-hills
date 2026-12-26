@@ -1,5 +1,6 @@
 "use client";
 
+import { ajustarStock, alVolverALaApp, aplicarStock, leerStock } from "@/lib/inventario";
 import { useState, useEffect, useMemo, createContext, useContext, useRef, type ReactNode, type ComponentType } from "react";
 import { useRouter } from "next/navigation";
 import dynamic from "next/dynamic";
@@ -539,7 +540,7 @@ const Field = ({ label, children }: { label: ReactNode; children: ReactNode }) =
 );
 
 const Row2 = ({ children }: { children: ReactNode }) => (
-  <div className="grid grid-cols-2 gap-2.5">{children}</div>
+  <div className="grid grid-cols-2 gap-2.5 [&>*]:min-w-0">{children}</div>
 );
 
 const Empty = ({ text }: { text: string }) => (
@@ -697,7 +698,7 @@ interface DataContextType {
     skipDuplicates?: boolean,
     updatePrices?: boolean
   ) => Promise<{ insertados: number; duplicados: number; actualizados: number }>;
-  updateProducto: (id: string, p: Omit<Producto, "id">) => Promise<void>;
+  updateProducto: (id: string, p: Omit<Producto, "id">, omitir?: ("stock" | "foto")[]) => Promise<void>;
   updateProductoFoto: (id: string, foto: string) => Promise<void>;
   deleteProducto: (id: string) => Promise<void>;
   addFactura: (f: Omit<Factura, "id" | "num">) => Promise<void>;
@@ -714,7 +715,7 @@ interface DataContextType {
   recibos: Recibo[];
   deleteRecibo: (id: string) => Promise<void>;
   ajustarInventario: (
-    cambios: { prodId: string; deltaReservado?: number; deltaStock?: number }[]
+    cambios: { prodId: string; deltaStock: number }[]
   ) => Promise<void>;
   addMejora: (m: Omit<Mejora, "id">) => Promise<void>;
   deleteMejora: (id: string) => Promise<void>;
@@ -1042,52 +1043,26 @@ const DataProvider = ({ children }: { children: ReactNode }) => {
     return Math.max(start - 1, max) + 1;
   };
 
-  // Una orden "activa" retiene reservas de inventario; al completarse o
-  // cancelarse las libera.
-  const ordenActiva = (estado: string) => estado !== "Completed" && estado !== "Cancelled";
-
-  // Ajusta reservas y/o stock de varios productos. Lee los valores actuales de
-  // la base (no del estado local) para no pisar cambios de otras sesiones, y
-  // nunca deja valores negativos. Castillo no lleva stock en vivo: se omite.
-  const ajustarInventario = async (
-    cambios: { prodId: string; deltaReservado?: number; deltaStock?: number }[]
-  ) => {
-    const efectivos = cambios.filter(
-      (c) => c.prodId && ((c.deltaReservado || 0) !== 0 || (c.deltaStock || 0) !== 0)
-    );
-    if (!efectivos.length) return;
-    const { data } = await supabase
-      .from("productos")
-      .select("id, stock, reservado, almacen")
-      .in("id", efectivos.map((c) => c.prodId));
-    if (!data) return;
-    const porId = new Map(
-      (data as { id: string; stock: number; reservado: number | null; almacen: string | null }[]).map((r) => [r.id, r])
-    );
-    const updates: { id: string; stock: number; reservado: number }[] = [];
-    for (const c of efectivos) {
-      const row = porId.get(c.prodId);
-      if (!row || !almacenInfo(almacenes, row.almacen || almacenPrincipal(almacenes)).lleva_stock) continue;
-      updates.push({
-        id: row.id,
-        stock: Math.max(0, Number(row.stock || 0) + (c.deltaStock || 0)),
-        reservado: Math.max(0, Number(row.reservado || 0) + (c.deltaReservado || 0)),
-      });
+  // Trae stock/reservado frescos de la base (de esos productos, o de todos).
+  // Si falla no interrumpe nada: queda lo que ya habia en pantalla.
+  const refreshStock = async (ids?: string[]) => {
+    try {
+      const filas = await leerStock(supabase, ids);
+      setProductos((prev) => aplicarStock(prev, filas));
+    } catch (err) {
+      console.error("[v0] No se pudo refrescar el inventario:", err);
     }
-    if (!updates.length) return;
-    await Promise.all(
-      updates.map((u) =>
-        supabase.from("productos").update({ stock: u.stock, reservado: u.reservado }).eq("id", u.id)
-      )
-    );
-    const porIdUpd = new Map(updates.map((u) => [u.id, u]));
-    setProductos((prev) =>
-      prev.map((p) => {
-        const u = porIdUpd.get(p.id);
-        return u ? { ...p, stock: u.stock, reservado: u.reservado } : p;
-      })
-    );
   };
+
+  // Mueve stock de forma atomica en la base; lanza error si no se pudo.
+  const ajustarInventario = async (cambios: { prodId: string; deltaStock: number }[]) => {
+    const filas = await ajustarStock(supabase, cambios);
+    setProductos((prev) => aplicarStock(prev, filas));
+  };
+
+  useEffect(() => alVolverALaApp(() => { refreshStock(); }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []);
 
   // --- Clientes ---
   const addCliente = async (cliente: Omit<Cliente, "id">) => {
@@ -1270,11 +1245,15 @@ const DataProvider = ({ children }: { children: ReactNode }) => {
     }
   };
 
-  const updateProducto = async (id: string, prod: Omit<Producto, "id">) => {
+  // `omitir`: campos que el usuario no toco en el form. No se mandan, para no
+  // pisar con un valor viejo el stock que movio una orden o una foto que aun
+  // no habia terminado de cargar.
+  const updateProducto = async (id: string, prod: Omit<Producto, "id">, omitir: ("stock" | "foto")[] = []) => {
     // foto_v lo administra el trigger de la base; un valor viejo del cliente
     // no debe pisarlo.
     const { foto_v: _fv, ...sinFotoV } = sanitizeProducto(prod);
-    const validated = sinFotoV;
+    const validated: Partial<Producto> = sinFotoV;
+    for (const campo of omitir) delete validated[campo];
     const { data, error } = await supabase.from("productos").update(validated).eq("id", id).select().single();
     if (error) throw new Error(error.message);
     setProductos((prev) => prev.map((p) => (p.id === id ? (data as Producto) : p)));
@@ -1438,11 +1417,8 @@ const DataProvider = ({ children }: { children: ReactNode }) => {
     const { data, error } = await supabase.from("ordenes").insert({ ...orden, num }).select().single();
     if (error) throw new Error(error.message);
     setOrdenes((prev) => [{ ...(data as Orden), lineas: (data as Orden).lineas || [] }, ...prev]);
-    if (ordenActiva(orden.estado)) {
-      await ajustarInventario(
-        (orden.lineas || []).map((l) => ({ prodId: l.prodId, deltaReservado: l.qty }))
-      );
-    }
+    // La reserva la calcula la base (trigger sobre ordenes); aca solo se lee.
+    await refreshStock((orden.lineas || []).map((l) => l.prodId));
     await logAct(`Order #${num} → ${orden.cli}`);
   };
 
@@ -1451,13 +1427,7 @@ const DataProvider = ({ children }: { children: ReactNode }) => {
     const { error } = await supabase.from("ordenes").delete().eq("id", id);
     if (error) throw new Error(error.message);
     setOrdenes((prev) => prev.filter((o) => o.id !== id));
-    // Liberar las reservas que la orden retenia (las completadas ya las
-    // consumieron al generar la factura).
-    if (orden && ordenActiva(orden.estado)) {
-      await ajustarInventario(
-        (orden.lineas || []).map((l) => ({ prodId: l.prodId, deltaReservado: -l.qty }))
-      );
-    }
+    if (orden) await refreshStock((orden.lineas || []).map((l) => l.prodId));
     await logAct(`Order deleted`);
   };
 
@@ -1470,23 +1440,7 @@ const DataProvider = ({ children }: { children: ReactNode }) => {
       throw new Error(error.message);
     }
     setOrdenes((prev) => prev.map((o) => (o.id === id ? { ...(data as Orden), lineas: (data as Orden).lineas || [] } : o)));
-    // Ajustar reservas por la DIFERENCIA entre lo que la orden retenia antes y
-    // lo que retiene ahora. Una orden Completed/Cancelled ya no retiene nada,
-    // asi que completarla o cancelarla libera sus reservas automaticamente.
-    const qtyMap = (o?: { estado: string; lineas?: LineaOrden[] } | null) => {
-      const m = new Map<string, number>();
-      if (o && ordenActiva(o.estado)) {
-        for (const l of o.lineas || []) m.set(l.prodId, (m.get(l.prodId) || 0) + l.qty);
-      }
-      return m;
-    };
-    const antes = qtyMap(anterior);
-    const despues = qtyMap(updated);
-    const idsProd = new Set([...antes.keys(), ...despues.keys()]);
-    const deltas = Array.from(idsProd)
-      .map((prodId) => ({ prodId, deltaReservado: (despues.get(prodId) || 0) - (antes.get(prodId) || 0) }))
-      .filter((c) => c.deltaReservado !== 0);
-    if (deltas.length) await ajustarInventario(deltas);
+    await refreshStock([...(anterior?.lineas || []), ...(updated.lineas || [])].map((l) => l.prodId));
     await logAct(`Order #${updated.num} updated`);
   };
 
@@ -1564,9 +1518,18 @@ const DataProvider = ({ children }: { children: ReactNode }) => {
       .select()
       .single();
     if (error) throw new Error(error.message);
+
+    // Primero el stock: si no se pudo sumar, se quita la compra recien creada
+    // para que reintentar no la duplique.
+    try {
+      await ajustarInventario(c.lineas.map((l) => ({ prodId: l.prodId, deltaStock: Number(l.qty) || 0 })));
+    } catch (err) {
+      await supabase.from("compras").delete().eq("id", (data as Compra).id);
+      throw err;
+    }
     setCompras((prev) => [data as Compra, ...prev]);
 
-    // Actualizar costo de cada producto y sumar stock (solo en almacenes con lleva_stock=true)
+    // Actualizar el costo de cada producto al mas reciente
     await Promise.all(
       c.lineas.map((l) => supabase.from("productos").update({ costo: l.costoUnitario }).eq("id", l.prodId))
     );
@@ -1576,7 +1539,6 @@ const DataProvider = ({ children }: { children: ReactNode }) => {
         return l ? { ...p, costo: l.costoUnitario } : p;
       })
     );
-    await ajustarInventario(c.lineas.map((l) => ({ prodId: l.prodId, deltaStock: Number(l.qty) || 0 })));
 
     // Cada compra le asigna el vendor a los productos que trae (con su ultimo
     // costo), asi la asignacion se va llenando sola con el uso. Si el producto
@@ -7984,8 +7946,11 @@ const Inventario = () => {
     setShow(true);
   };
 
+  // Stock y foto con los que se abrio el form: si no cambian, no se guardan.
+  const originalRef = useRef<{ stock: number; foto: string | null }>({ stock: 0, foto: null });
   const openEdit = (p: Producto) => {
     setEditId(p.id);
+    originalRef.current = { stock: Number(p.stock) || 0, foto: p.foto || null };
     setFoto(p.foto || null);
     setEtqInput("");
     setFormAlmacen(p.almacen || almacenPrincipal(almacenes));
@@ -8059,7 +8024,10 @@ const Inventario = () => {
     };
     try {
       if (editId) {
-        await updateProducto(editId, productData);
+        const omitir: ("stock" | "foto")[] = [];
+        if (productData.stock === originalRef.current.stock) omitir.push("stock");
+        if ((foto || null) === originalRef.current.foto) omitir.push("foto");
+        await updateProducto(editId, productData, omitir);
       } else {
         await addProducto(productData);
       }
@@ -9770,14 +9738,18 @@ const Ordenes = () => {
   const completePick = async () => {
     if (!picking || completing) return;
     setCompleting(true);
+    // Hasta donde llego: 1 = orden completada, 2 = stock descontado, 3 = facturada.
+    let paso = 0;
     try {
       const lineasFinal = pickItems.map(({ picked, ...rest }) => rest);
       // Al pasar a Completed, updateOrden libera las reservas de la orden;
       // aqui solo falta descontar del stock lo que realmente salio del almacen.
       await updateOrden(picking.id, { ...picking, lineas: lineasFinal, estado: "Completed" });
+      paso = 1;
       await ajustarInventario(
         pickItems.map((it) => ({ prodId: it.prodId, deltaStock: -(it.qtyEnviada ?? it.qty) }))
       );
+      paso = 2;
 
       // Genera la factura solo con lo que realmente se envio (cantidad enviada > 0)
       const facturaLineas: LineaFactura[] = pickItems
@@ -9806,6 +9778,7 @@ const Ordenes = () => {
         lineas: facturaLineas,
         orden_id: picking.id,
       });
+      paso = 3;
 
       // Venta perdida: una fila por cada linea que quedo en 0 (missing, sin
       // stock para enviarla) -- para el reporte mensual de "cuanto he perdido".
@@ -9873,6 +9846,24 @@ const Ordenes = () => {
       if (faltas.length) setBoPrompt({ orden: picking, cliNombre: cInfo?.nom || picking.cli, items: faltas });
       setPicking(null);
     } catch (err) {
+      if (paso === 3) {
+        // La factura ya existe: reintentar la duplicaria.
+        alert(`The invoice was created, but a follow-up step failed: ${err instanceof Error ? err.message : String(err)}. Do not complete this order again.`);
+        setPicking(null);
+        return;
+      }
+      // Sin factura: deshacer, para que reintentar no descuente el stock dos veces.
+      try {
+        if (paso >= 2) {
+          await ajustarInventario(pickItems.map((it) => ({ prodId: it.prodId, deltaStock: it.qtyEnviada ?? it.qty })));
+        }
+        if (paso >= 1) await updateOrden(picking.id, { ...picking, lineas: pickItems, estado: "In Progress" });
+      } catch (undoErr) {
+        console.error("[v0] No se pudo deshacer el pick incompleto:", undoErr);
+        alert("Connection lost while completing the order. Check the order and its stock before trying again.");
+        setPicking(null);
+        return;
+      }
       alert(
         `Could not complete the order: ${err instanceof Error ? err.message : String(err)}. Please try again.`
       );
@@ -11893,11 +11884,15 @@ const Compras = () => {
     if (!vendorSel || (vendorSel === "__new__" && !proveedor.trim())) { alert("Choose the vendor"); return; }
     if (!fecha) { alert("Select a date"); return; }
     if (!lineas.length) { alert("Add at least one product"); return; }
+    const sinQty = lineas.find((l) => !(l.qty > 0));
+    if (sinQty) { alert(`Enter the quantity for ${sinQty.prodNom.toUpperCase()}`); return; }
     setSaving(true);
     try {
       // Vendor nuevo escrito aca mismo: se crea antes de guardar la compra
       const vendor = vendorSel === "__new__" ? await addVendor({ nombre: proveedor.trim() }) : vendors.find((v) => v.id === vendorSel);
       if (!vendor) throw new Error("Vendor not found");
+      // Ya existe: si la compra falla, reintentar no debe crearlo otra vez.
+      setVendorSel(vendor.id);
       await addCompra({
         proveedor: vendor.nombre,
         vendor_id: vendor.id,
@@ -11995,7 +11990,7 @@ const Compras = () => {
         <Modal title="New Purchase" onClose={() => setShow(false)}>
           <Row2>
             <Field label="Vendor">
-              <select value={vendorSel} onChange={(e) => setVendorSel(e.target.value)} className="w-full px-3 py-2.5 rounded-xl border border-input bg-card text-card-foreground text-base outline-none focus:ring-2 focus:ring-ring">
+              <select value={vendorSel} onChange={(e) => setVendorSel(e.target.value)} className="h-[46px] w-full px-3 py-2.5 rounded-xl border border-input bg-card text-card-foreground text-base outline-none focus:ring-2 focus:ring-ring">
                 <option value="">Choose…</option>
                 {vendors.map((v) => (
                   <option key={v.id} value={v.id}>{v.nombre}</option>
@@ -12007,7 +12002,7 @@ const Compras = () => {
               )}
             </Field>
             <Field label="Date">
-              <input type="date" value={fecha} onChange={(e) => setFecha(e.target.value)} className="w-full px-3 py-2.5 rounded-xl border border-input bg-card text-card-foreground text-base outline-none focus:ring-2 focus:ring-ring" />
+              <input type="date" value={fecha} onChange={(e) => setFecha(e.target.value)} className="h-[46px] w-full px-3 py-2.5 rounded-xl border border-input bg-card text-card-foreground text-base outline-none focus:ring-2 focus:ring-ring" />
             </Field>
           </Row2>
           <Field label="Supplier invoice # (optional)">
@@ -12048,7 +12043,7 @@ const Compras = () => {
                   </div>
                   <div className="w-16 shrink-0">
                     <label className="text-[9px] font-bold uppercase text-muted-foreground">Qty</label>
-                    <input type="number" min="0" value={l.qty} onChange={(e) => setLineaQty(l.prodId, parseInt(e.target.value) || 0)} className="w-full px-2 py-1.5 rounded-lg border border-input bg-card text-card-foreground text-sm outline-none focus:ring-2 focus:ring-ring" />
+                    <input type="number" inputMode="numeric" min="0" value={l.qty || ""} onChange={(e) => setLineaQty(l.prodId, parseInt(e.target.value) || 0)} className="w-full px-2 py-1.5 rounded-lg border border-input bg-card text-card-foreground text-sm outline-none focus:ring-2 focus:ring-ring" />
                   </div>
                   <div className="w-20 shrink-0">
                     <label className="text-[9px] font-bold uppercase text-muted-foreground">Cost</label>
@@ -12085,7 +12080,6 @@ const Compras = () => {
                 <input
                   type="file"
                   accept="image/*,application/pdf,.pdf,.xls,.xlsx,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                  capture="environment"
                   className="hidden"
                   disabled={subiendoComprobante}
                   onChange={(e) => handleComprobanteUpload(e.target.files?.[0])}
@@ -12102,7 +12096,7 @@ const Compras = () => {
           )}
 
           <button
-            disabled={saving || !proveedor.trim() || !lineas.length}
+            disabled={saving || subiendoComprobante}
             onClick={handleSave}
             className={`w-full px-4 py-2.5 rounded-full font-bold text-sm ${GLASS_BTN_PRIMARY} disabled:opacity-50`}
           >

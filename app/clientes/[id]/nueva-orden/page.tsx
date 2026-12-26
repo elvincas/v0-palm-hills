@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useParams, useRouter } from 'next/navigation'
 import { createClient } from '@/lib/supabase/client'
 import { flexibleSearch } from '@/lib/search'
+import { alVolverALaApp, aplicarStock, leerStock } from '@/lib/inventario'
 import { BackButton } from '@/components/back-button'
 import { MoneyInput } from '@/components/ui/money-input'
 import { type Almacen, almacenInfo, almacenPrincipal } from '@/lib/almacenes'
@@ -507,6 +508,18 @@ export default function NuevaOrdenPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clienteId])
 
+  // Al volver a la app, refrescar el inventario: la pantalla puede llevar horas
+  // abierta con un pedido a medias.
+  useEffect(
+    () =>
+      alVolverALaApp(() => {
+        leerStock(createClient())
+          .then((filas) => setProductos((prev) => aplicarStock(prev, filas)))
+          .catch((err) => console.error('[v0] No se pudo refrescar el inventario:', err))
+      }),
+    [],
+  )
+
   const allTags = useMemo(() => {
     const set = new Set<string>()
     productos.forEach((p) => (p.etiquetas || []).forEach((t) => set.add(t)))
@@ -877,12 +890,7 @@ export default function NuevaOrdenPage() {
 
       if (ordenError) throw ordenError
 
-      // Reservar inventario: reservado += qty para cada producto (solo en almacenes con lleva_stock=true)
-      for (const { p, qty } of seleccionados) {
-        if (!almacenInfo(almacenes, p.almacen || almacenPrincipal(almacenes)).lleva_stock) continue
-        const nuevoReservado = Number(p.reservado || 0) + qty
-        await supabase.from('productos').update({ reservado: nuevoReservado }).eq('id', p.id)
-      }
+      // La reserva de inventario la hace la base al insertar la orden (trigger).
 
       localStorage.removeItem(DRAFT_KEY)
       try { localStorage.removeItem(NOTA_KEY) } catch {}

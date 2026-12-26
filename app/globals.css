@@ -189,3 +189,16 @@
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }
+
+/* iOS dibuja los input de fecha con ancho propio y se salen de su columna. */
+input[type="date"] {
+  -webkit-appearance: none;
+  appearance: none;
+  min-width: 0;
+  max-width: 100%;
+}
+
+input[type="date"]::-webkit-date-and-time-value {
+  margin: 0;
+  text-align: left;
+}

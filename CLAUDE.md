@@ -229,6 +229,13 @@ El campo `almacen` en `productos` y en líneas de factura/orden/compra sigue sie
 
 **Sin migración de datos**: la tabla se sembró con los dos almacenes ya existentes (`palmhills` lleva_stock=true, `castillo` lleva_stock=false) — ninguna fila de `productos`/`facturas`/`ordenes`/`compras` se tocó, solo se les agregó metadata a los mismos slugs que ya usaban.
 
+### Stock y reservado (2026-12-26) — `lib/inventario.ts`
+**`productos.reservado` lo calcula la base, la app NUNCA lo escribe.** Un trigger sobre `ordenes` (insert/delete/update de `estado` o `lineas`) lo deja igual a la suma de `qty` de las órdenes activas (todo menos Completed/Cancelled; los back orders cuentan), y otro trigger en `productos` ignora cualquier escritura directa. Antes cada pantalla lo sumaba/restaba por su cuenta y New Order escribía el valor que tenía en memoria: quedaron 100+ productos con reservas fantasma (ACROMONA: 400 en stock, 800 reservadas, 0 órdenes) y New Order los mostraba agotados. Migración: `migrations/2026-12-26_reservado_derivado.sql`.
+- **Mover stock**: solo con `ajustarStock` (RPC `ajustar_stock`, suma atómica en la base, lanza error si falla). No leer-y-reescribir `stock`.
+- **Refresco**: Home y New Order vuelven a leer stock/reservado al regresar a la app (`alVolverALaApp`), porque la PWA del iPhone queda congelada con datos viejos.
+- **Editar producto** no manda `stock` ni `foto` si no se tocaron en el form (`omitir` en `updateProducto`): antes pisaba el stock con un valor viejo, y si la foto aún no había cargado la borraba.
+- `completePick` se deshace solo si falla antes de crear la factura, para que reintentar no descuente dos veces.
+
 ### Company Profile (2026-07-24)
 Nombre/logo/dirección/contacto editables desde "Company Profile" en el menú More (solo admin) — reemplazan lo que antes estaba escrito directo en el código en ~10 lugares distintos. `useData().empresa` (o el fetch directo a la tabla `empresa` en las páginas standalone) alimenta: el header de la app, y el encabezado de **todos** los documentos que ve el cliente — factura, estimate, remito, nota de crédito, estado de cuenta — tanto en pantalla (HTML) como en sus PDFs (incluyendo Catalog y Aging Report). El logo se sube y comprime a PNG (preserva transparencia, a diferencia de los compresores de foto de producto/comprobante que rellenan blanco) con `compressLogo`, máx. 400px.
 

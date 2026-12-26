@@ -332,25 +332,7 @@ export default function CotizacionPage() {
         .select()
         .single();
       if (oErr) throw oErr;
-      // Reservar inventario para cada linea (mismo criterio que addOrden en el DataContext)
-      const prodIds = lineasOrden.filter((l) => l.prodId).map((l) => l.prodId);
-      if (prodIds.length) {
-        const { data: prods } = await supabase.from("productos").select("id, reservado, almacen").in("id", prodIds);
-        if (prods) {
-          const porId = new Map((prods as { id: string; reservado: number | null; almacen: string | null }[]).map((p) => [p.id, p]));
-          const { data: almacenesData } = await supabase.from("almacenes").select("id, lleva_stock");
-          const llevaStock = new Map((almacenesData || []).map((a: { id: string; lleva_stock: boolean }) => [a.id, a.lleva_stock]));
-          await Promise.all(
-            lineasOrden.map(async (l) => {
-              const row = l.prodId ? porId.get(l.prodId) : undefined;
-              if (!row) return;
-              const alm = row.almacen || "palmhills";
-              if (llevaStock.has(alm) && llevaStock.get(alm) === false) return;
-              await supabase.from("productos").update({ reservado: Number(row.reservado || 0) + l.qty }).eq("id", row.id);
-            })
-          );
-        }
-      }
+      // La reserva de inventario la hace la base al insertar la orden (trigger).
       await cambiarEstado("Accepted");
       router.push(`/ordenes/${(ordenNueva as { id: string }).id}/estimado`);
     } catch (err) {

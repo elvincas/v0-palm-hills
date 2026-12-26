@@ -1,5 +1,6 @@
 "use client";
 
+import { ajustarStock } from "@/lib/inventario";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
@@ -406,40 +407,9 @@ export default function FacturaPage() {
     load();
   }, [facturaId, supabase]);
 
-  // Ajusta stock/reservado leyendo los valores actuales de la base; nunca deja
-  // negativos y omite Castillo (no lleva stock en vivo). Misma logica que el
-  // DataProvider, duplicada aqui porque esta pagina no vive dentro de el.
-  const ajustarInventario = async (
-    cambios: { prodId: string; deltaReservado?: number; deltaStock?: number }[]
-  ) => {
-    const efectivos = cambios.filter(
-      (c) => c.prodId && ((c.deltaReservado || 0) !== 0 || (c.deltaStock || 0) !== 0)
-    );
-    if (!efectivos.length) return;
-    const { data } = await supabase
-      .from("productos")
-      .select("id, stock, reservado, almacen")
-      .in("id", efectivos.map((c) => c.prodId));
-    if (!data) return;
-    const porId = new Map(
-      (data as { id: string; stock: number; reservado: number | null; almacen: string | null }[]).map((r) => [r.id, r])
-    );
-    await Promise.all(
-      efectivos.flatMap((c) => {
-        const row = porId.get(c.prodId);
-        if (!row || !almacenInfo(almacenes, row.almacen || almacenPrincipal(almacenes)).lleva_stock) return [];
-        return [
-          supabase
-            .from("productos")
-            .update({
-              stock: Math.max(0, Number(row.stock || 0) + (c.deltaStock || 0)),
-              reservado: Math.max(0, Number(row.reservado || 0) + (c.deltaReservado || 0)),
-            })
-            .eq("id", row.id),
-        ];
-      })
-    );
-  };
+  // El reservado lo calcula la base a partir de las ordenes (ver lib/inventario).
+  const ajustarInventario = (cambios: { prodId: string; deltaStock: number }[]) =>
+    ajustarStock(supabase, cambios);
 
   // Revierte la factura a una orden "In Progress" con todo pickeado, lista
   // para ajustar y volver a facturar. Devuelve al stock lo enviado y vuelve a
@@ -474,7 +444,6 @@ export default function FacturaPage() {
             lineas.map((l) => ({
               prodId: l.prodId,
               deltaStock: l.qtyEnviada ?? l.qty,
-              deltaReservado: l.qty,
             }))
           );
           // El remito pendiente ya no aplica: se regenera al completar de nuevo
@@ -551,7 +520,6 @@ export default function FacturaPage() {
           lineasOrden.map((l) => ({
             prodId: l.prodId,
             deltaStock: l.qtyEnviada ?? l.qty,
-            deltaReservado: l.qty,
           }))
         );
         if (omitidas > 0) {
@@ -587,10 +555,6 @@ export default function FacturaPage() {
       if (orden) {
         const lineas = (orden.lineas || []) as LineaOrdenRev[];
         await ajustarInventario(lineas.map((l) => ({ prodId: l.prodId, deltaStock: l.qtyEnviada ?? l.qty })));
-        // Si la orden quedo en otro estado (no Completed), todavia retenia reservas
-        if (orden.estado !== "Completed" && orden.estado !== "Cancelled") {
-          await ajustarInventario(lineas.map((l) => ({ prodId: l.prodId, deltaReservado: -l.qty })));
-        }
         await supabase.from("remitos").delete().eq("orden_id", orden.id).eq("enviado", false);
         await supabase.from("faltantes").delete().eq("orden_id", orden.id);
         const { error: oErr } = await supabase.from("ordenes").delete().eq("id", orden.id);
