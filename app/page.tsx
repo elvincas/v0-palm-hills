@@ -20,7 +20,7 @@ import { Switch } from "@/components/ui/switch";
 import { useTheme, type Theme } from "@/hooks/use-theme";
 import { useLang } from "@/lib/i18n";
 import { BackOrderPicker } from "@/components/back-order-picker";
-import { type BackOrderItem, esBackOrder } from "@/lib/back-order";
+import { type BackOrderItem, esBackOrder, sumarABackOrderAbierto } from "@/lib/back-order";
 
 const Cropper = dynamic(() => import("react-easy-crop"), { ssr: false }) as ComponentType<
   Partial<CropperProps>
@@ -708,6 +708,7 @@ interface DataContextType {
   deleteNotaCredito: (id: string) => Promise<void>;
   setNotaCreditoAplicada: (id: string, aplicada: boolean, aplicadaEn?: string) => Promise<void>;
   addOrden: (o: Omit<Orden, "id" | "num">) => Promise<void>;
+  addBackOrder: (o: Omit<Orden, "id" | "num">) => Promise<void>;
   deleteOrden: (id: string) => Promise<void>;
   updateOrden: (id: string, o: Orden) => Promise<void>;
   addRemito: (r: Omit<Remito, "id" | "num">) => Promise<void>;
@@ -1422,6 +1423,18 @@ const DataProvider = ({ children }: { children: ReactNode }) => {
     await logAct(`Order #${num} → ${orden.cli}`);
   };
 
+  // Crea un back order, o lo une al que el cliente ya tenga abierto.
+  const addBackOrder = async (orden: Omit<Orden, "id" | "num">) => {
+    const c = clientes.find((x) => x.id === orden.cli) || clientes.find((x) => x.nom === orden.cli);
+    const clis = Array.from(new Set([orden.cli, ...(c ? [c.id, c.nom] : [])]));
+    const union = await sumarABackOrderAbierto(supabase, clis, { lineas: orden.lineas || [], back_order: orden.back_order || [] });
+    if (!union) return addOrden(orden);
+    const act = union.orden as unknown as Orden;
+    setOrdenes((prev) => prev.filter((o) => !union.borradas.includes(o.id)).map((o) => (o.id === act.id ? { ...o, ...act } : o)));
+    await refreshStock((act.lineas || []).map((l) => l.prodId));
+    await logAct(`Back order #${act.num} updated`);
+  };
+
   const deleteOrden = async (id: string) => {
     const orden = ordenes.find((o) => o.id === id);
     const { error } = await supabase.from("ordenes").delete().eq("id", id);
@@ -1900,6 +1913,7 @@ const DataProvider = ({ children }: { children: ReactNode }) => {
     deleteNotaCredito,
     setNotaCreditoAplicada,
     addOrden,
+    addBackOrder,
     deleteOrden,
     updateOrden,
     addRemito,
@@ -9526,7 +9540,8 @@ const BackOrderPromptModal = ({
   items: FaltaPick[];
   onClose: () => void;
 }) => {
-  const { addOrden } = useData();
+  const { addBackOrder, ordenes } = useData();
+  const abierto = ordenes.filter((o) => o.cli === orden.cli && esBackOrder(o)).sort((a, b) => a.num - b.num)[0];
   const [sel, setSel] = useState<Record<string, boolean>>(() => Object.fromEntries(items.map((it) => [it.linea.prodId, true])));
   const [qty, setQty] = useState<Record<string, number>>(() => Object.fromEntries(items.map((it) => [it.linea.prodId, it.falta])));
   const [saving, setSaving] = useState(false);
@@ -9541,7 +9556,7 @@ const BackOrderPromptModal = ({
         return { ...linea, qty: q, qtyEnviada: q, picked: false };
       });
       const total = lineas.reduce((a, l) => a + l.qty * (l.precioFinal ?? l.precio), 0);
-      await addOrden({
+      await addBackOrder({
         cli: orden.cli,
         fecha: today(),
         estado: "Pending",
@@ -9559,7 +9574,9 @@ const BackOrderPromptModal = ({
   return (
     <Modal title={`${items.length} item${items.length === 1 ? "" : "s"} couldn't ship`} onClose={onClose}>
       <p className="text-xs text-muted-foreground -mt-2 mb-3">
-        Create a back order for {cliNombre}? It waits in Back Orders until the stock arrives. Order #{orden.num} is already invoiced with what shipped.
+        {abierto
+          ? `${cliNombre} already has back order #${abierto.num}: these items are added to it, without repeating products.`
+          : `Create a back order for ${cliNombre}? It waits in Back Orders until the stock arrives.`} Order #{orden.num} is already invoiced with what shipped.
       </p>
       <div className="border border-border rounded-3xl overflow-hidden mb-3">
         {items.map(({ linea, falta }) => {
@@ -9595,7 +9612,7 @@ const BackOrderPromptModal = ({
         })}
       </div>
       <button onClick={crear} disabled={!elegidos.length || saving} className={`w-full px-4 py-2.5 rounded-full font-bold text-sm mb-2 ${GLASS_BTN_PRIMARY} disabled:opacity-50`}>
-        {saving ? "..." : `Create back order · ${elegidos.length} item${elegidos.length === 1 ? "" : "s"}`}
+        {saving ? "..." : `${abierto ? `Add to #${abierto.num}` : "Create back order"} · ${elegidos.length} item${elegidos.length === 1 ? "" : "s"}`}
       </button>
       <button onClick={onClose} className={`w-full px-4 py-2.5 rounded-full font-bold text-sm ${GLASS_BTN}`}>
         No thanks
@@ -10063,6 +10080,18 @@ const Ordenes = () => {
     setBoOrden(o);
   };
 
+  // Una orden que espera varios productos sale en varios grupos: al borrarla
+  // desaparece de todos, por eso el aviso los nombra.
+  const borrarBackOrder = async (o: Orden) => {
+    const espera = (o.back_order || []).map((b) => `• ${b.prodNom.toUpperCase()} × ${b.qty}`).join("\n");
+    if (!confirm(`Delete back order #${o.num} for ${clienteFor(o.cli)?.nom || o.cli}?\n\n${espera}\n\nThis cannot be undone.`)) return;
+    try {
+      await deleteOrden(o.id);
+    } catch (err) {
+      alert("Error deleting back order: " + (err instanceof Error ? err.message : String(err)));
+    }
+  };
+
   const guardarBackOrder = async () => {
     if (!boOrden || boSaving) return;
     if (boItems.length === 0) {
@@ -10420,9 +10449,9 @@ const Ordenes = () => {
                               )}
                             </div>
                           </div>
-                          <div className="mt-2 flex gap-2">
+                          <div className={`mt-2 grid gap-2 ${readOnly ? "grid-cols-1" : "grid-cols-2"}`}>
                             <button
-                              className="flex-1 py-2 rounded-xl bg-card border border-border text-primary text-xs font-bold"
+                              className="py-2 rounded-xl bg-card border border-border text-primary text-xs font-bold"
                               onClick={() => router.push(`/ordenes/${o.id}/estimado`)}
                             >
                               📋 Estimate
@@ -10430,13 +10459,19 @@ const Ordenes = () => {
                             {!readOnly && (
                               <>
                                 <button
-                                  className="flex-1 py-2 rounded-xl bg-card border border-border text-card-foreground text-xs font-bold"
+                                  className="py-2 rounded-xl bg-card border border-border text-card-foreground text-xs font-bold"
                                   onClick={() => startEdit(o)}
                                 >
                                   ✏️ Edit
                                 </button>
                                 <button
-                                  className="flex-1 py-2 rounded-xl bg-primary border border-primary text-primary-foreground text-xs font-bold"
+                                  className="py-2 rounded-xl bg-card border border-border text-destructive text-xs font-bold"
+                                  onClick={() => borrarBackOrder(o)}
+                                >
+                                  🗑️ Delete
+                                </button>
+                                <button
+                                  className="py-2 rounded-xl bg-primary border border-primary text-primary-foreground text-xs font-bold"
                                   onClick={() => abrirLiberar(o)}
                                 >
                                   ✓ Release

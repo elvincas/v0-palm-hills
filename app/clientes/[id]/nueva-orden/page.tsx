@@ -12,7 +12,7 @@ import { idbOpen, idbGetAll, idbPut, type FotoCache } from '@/lib/foto-cache'
 import { NotaOrden } from '@/components/nota-orden'
 import { aprender, aprendizajeVacio, cargarAprendizaje } from '@/lib/nota-aprendizaje'
 import { BackOrderPicker } from '@/components/back-order-picker'
-import { type BackOrderItem } from '@/lib/back-order'
+import { type BackOrderItem, sumarABackOrderAbierto } from '@/lib/back-order'
 
 interface Cliente {
   id: string
@@ -864,6 +864,21 @@ export default function NuevaOrdenPage() {
         qtyEnviada: qty,
         almacen: p.almacen || almacenPrincipal(almacenes),
       }))
+
+      // Un solo back order por cliente: si ya tiene uno abierto, se une a ese.
+      if (backOrder) {
+        const union = await sumarABackOrderAbierto(supabase, [clienteId, ...(cliente ? [cliente.nom] : [])], {
+          lineas: lineasDetalle,
+          back_order: esperando,
+        })
+        if (union) {
+          localStorage.removeItem(DRAFT_KEY)
+          try { localStorage.removeItem(NOTA_KEY) } catch {}
+          alert(`Added to back order #${union.orden.num}, which this client already had open.`)
+          router.push(`/clientes/${clienteId}`)
+          return
+        }
+      }
 
       // Siguiente número de orden global (consulta solo el máximo, no toda la tabla)
       const { data: maxRow } = await supabase
